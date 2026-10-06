@@ -1,4 +1,5 @@
 import type { CompetitorRelationship } from "./types.js";
+import type { ReviewPriority } from "./competitor-priority.js";
 
 export interface ProductCapability {
   id: string;
@@ -37,6 +38,8 @@ export interface PackageAnalysis {
 }
 
 export interface IntelligencePackage extends PackageAnalysis {
+  review_priority_score: number | null;
+  review_priority: ReviewPriority | null;
   processing_status?: string;
   package_name: string;
   published_version: string | null;
@@ -63,5 +66,5 @@ export interface IntelligencePackage extends PackageAnalysis {
   last_seen_at: string | null;
 }
 
-export const DIRECTORY_SORTS = ["downloads", "likes", "score", "published", "appearances", "rank", "name"] as const;
+export const DIRECTORY_SORTS = ["downloads", "likes", "priority", "score", "published", "appearances", "rank", "name"] as const;
 export const DIRECTORY_FILTERS = ["view", "provider", "action", "platform", "relationship", "migration", "review", "age_months", "q", "sort", "order", "page", "limit"] as const;

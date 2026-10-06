@@ -2,6 +2,7 @@ import bundledCatalog from '../../catalog/catalog-v3.json';
 import { ANALYSIS_VERSION } from '../shared/competitor-analysis.js';
 import { sha256Hex, stableJson } from '../shared/catalog.js';
 import { applicablePolicy, policyFor, evidenceSnapshot, REVIEW_SCOPE, REVIEW_POLICY_VERSION, type EvidenceRow } from './review-policy.js';
+import { recalculatePackagePriority } from './competitor-priority.js';
 
 export function packageNames(value: unknown): string[] {
   if (!Array.isArray(value) || !value.length || value.length > 10 || value.some(n => typeof n !== 'string' || !/^[a-z][a-z0-9_]{0,99}$/.test(n)) || new Set(value).size !== value.length) {
@@ -81,6 +82,7 @@ export async function syncEvidence(env: Env, body: { packages: EvidenceInput[]; 
       .bind(JSON.stringify(metadata), p.observed_at, metadata.published, p.documentation, metadata.version, p.documentation ? p.observed_at : null,
         JSON.stringify(p.sources), hash, p.product_commit, ANALYSIS_VERSION, stamp, p.package_name, ...snapshot.values).run();
     if (!result.meta.changes) { results.push({ package_name: p.package_name, status: 'conflict', reason: 'Evidence changed concurrently.' }); continue; }
+    await recalculatePackagePriority(env, p.package_name);
     const updated = (await env.DB.prepare('SELECT * FROM competitor_registry WHERE package_name=?').bind(p.package_name).first<EvidenceRow>())!;
     await applicablePolicy(env, updated, p.product_commit);
     results.push({ package_name: p.package_name, status: 'synced', evidence_hash: hash, product_commit: p.product_commit });

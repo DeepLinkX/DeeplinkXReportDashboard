@@ -8,6 +8,8 @@ import { recordDiagnostic, storeRawBody, enforceRetention } from "./retention.js
 import { retryDelay } from "./scanner.js";
 import { beforePubdevRequest, recordPubdevThrottle, PubdevDeferredError } from "./pubdev.js";
 import { RetryableCompetitorError, PermanentCompetitorError, updatePackageComparisons } from "./competitors.js";
+import { recalculatePackagePriority, recalculatePriorityBatch } from "./competitor-priority.js";
+import type { ReviewPriority } from "../shared/competitor-priority.js";
 
 const DAY = 86_400_000;
 const catalog = bundledCatalog as unknown as { source_commit: string; capabilities: ProductCapability[] };
@@ -91,6 +93,7 @@ export async function refreshPackage(env: Env, name: string, attempts = 1, runId
         .bind(JSON.stringify(metadata), stamp, metadata.published, stamp, name).run();
       row = { ...row, metadata_json: JSON.stringify(metadata), metadata_captured_at: stamp, metadata_error: null };
     } catch (error) { await stageError(env, name, "metadata", error); }
+    await recalculatePackagePriority(env, name);
   }
   const metadata = parse<Metadata | null>(row.metadata_json, null);
   if (!metadata) throw new PermanentCompetitorError("Package metadata is unavailable; no relationship inferred.","intelligence-metadata-missing");
@@ -142,12 +145,14 @@ export async function refreshPackage(env: Env, name: string, attempts = 1, runId
         env.DB.prepare("INSERT OR IGNORE INTO competitor_metric_observations(package_name,captured_at,metrics_json) VALUES(?,?,?)").bind(name, stamp, JSON.stringify(score)),
       ]);
     } catch (error) { await stageError(env, name, "metrics", error); }
+    await recalculatePackagePriority(env, name);
   }
   await env.DB.prepare("UPDATE competitor_registry SET processing_status=? WHERE package_name=?")
     .bind(policy.decision ? "reused_decision" : policy.policy?.state === "reopened" ? "pending_review" : metricsEligible ? "metrics_eligible" : "classified", name).run();
   await env.DB.prepare(`UPDATE competitor_registry SET analysis_json=?,relationship=?,evidence_hash=?,product_commit=?,classifier_version=?,
     refresh_status=CASE WHEN metadata_error IS NOT NULL OR metrics_error IS NOT NULL OR documentation_error IS NOT NULL THEN 'partial' ELSE 'complete' END,updated_at=? WHERE package_name=?`)
     .bind(JSON.stringify(analysis), analysis.relationship, hash, catalog.source_commit, ANALYSIS_VERSION, now(), name).run();
+  await recalculatePackagePriority(env, name);
   const enriched = directoryPackage((await env.DB.prepare("SELECT * FROM competitor_registry WHERE package_name=?").bind(name).first<RegistryRow>())!);
   if (row.evidence_hash !== hash || row.product_commit !== catalog.source_commit) await updatePackageComparisons(env, enriched);
   return enriched;
@@ -158,7 +163,9 @@ function directoryPackage(row: RegistryRow): IntelligencePackage {
   const score = parse<Score | null>(row.score_json, null);
   const fallback = analyzePackage({ name: "", description: "", topics: [], source_url: "" }, []);
   const analysis = { ...fallback, ...parse<Partial<PackageAnalysis>>(row.analysis_json, {}) };
-  return { ...analysis, package_name: String(row.package_name), published_version: metadata?.version ?? null,
+  return { ...analysis, review_priority_score: row.review_priority_score == null ? null : Number(row.review_priority_score),
+    review_priority: parse<ReviewPriority | null>(row.review_priority_json, null),
+    package_name: String(row.package_name), published_version: metadata?.version ?? null,
     published_at: metadata?.published ?? null, description: metadata?.description ?? "", topics: metadata?.topics ?? [], platforms: score?.platforms ?? [],
     downloads_30d: score?.downloads_30d ?? null, likes: score?.likes ?? null, points: score?.points ?? null, max_points: score?.max_points ?? null,
     metadata_captured_at: row.metadata_captured_at as string | null, metrics_captured_at: row.metrics_captured_at as string | null,
@@ -197,6 +204,7 @@ export function filterDirectory(items: IntelligencePackage[], options: Record<st
   function value(item: IntelligencePackage): number | string | null {
     switch (options.sort) {
       case "likes": return item.likes;
+      case "priority": return item.review_priority_score ?? null;
       case "score": return item.points !== null && item.max_points ? item.points / item.max_points : null;
       case "published": return item.published_at ? Date.parse(item.published_at) : null;
       case "appearances": return item.relevant_occurrence_count;
@@ -229,10 +237,10 @@ export async function directoryResponse(env: Env, url: URL): Promise<unknown> {
   if(options.q) {clauses.push("instr(lower(cr.package_name||' '||COALESCE(json_extract(cr.metadata_json,'$.description'),'')),?)>0");parameters.push(options.q.toLowerCase());}
   if(options.age_months) {clauses.push("julianday('now')-julianday(cr.published_at)>=?");parameters.push(Number(options.age_months)*30.4375);}
   const where=clauses.length?`WHERE ${clauses.join(" AND ")}`:"";
-  const sortColumn:Record<string,string>={downloads:"cr.downloads_30d",likes:"cr.likes",score:"cr.points*1.0/NULLIF(cr.max_points,0)",published:"julianday(cr.published_at)",appearances:"COALESCE(cc.relevant_occurrence_count,0)",rank:"cc.relevant_best_rank",name:"cr.package_name"};
+  const sortColumn:Record<string,string>={downloads:"cr.downloads_30d",likes:"cr.likes",priority:"cr.review_priority_score",score:"cr.points*1.0/NULLIF(cr.max_points,0)",published:"julianday(cr.published_at)",appearances:"COALESCE(cc.relevant_occurrence_count,0)",rank:"cc.relevant_best_rank",name:"cr.package_name"};
   const sort=sortColumn[options.sort];
   const from=`FROM competitor_registry cr LEFT JOIN competitor_classifications cc ON cc.package_name=cr.package_name AND cc.run_id=(SELECT id FROM runs WHERE profile='full' AND report_materialized=1 ORDER BY report_date DESC,created_at DESC LIMIT 1)`;
-  const selectedColumns="cr.package_name,cr.metadata_json,cr.score_json,cr.analysis_json,cr.metadata_captured_at,cr.metrics_captured_at,cr.documentation_captured_at,cr.metadata_error,cr.metrics_error,cr.documentation_error,cr.evidence_hash,cr.product_commit,cr.classifier_version,cr.refresh_status,cr.last_seen_at,cr.processing_status";
+  const selectedColumns="cr.package_name,cr.metadata_json,cr.score_json,cr.analysis_json,cr.metadata_captured_at,cr.metrics_captured_at,cr.documentation_captured_at,cr.metadata_error,cr.metrics_error,cr.documentation_error,cr.evidence_hash,cr.product_commit,cr.classifier_version,cr.refresh_status,cr.last_seen_at,cr.processing_status,cr.review_priority_score,cr.review_priority_json";
   const results=await env.DB.batch<Record<string,unknown>>([
     env.DB.prepare(`SELECT ${selectedColumns},cc.relevant_occurrence_count,cc.relevant_best_rank ${from} ${where}
       ORDER BY (${sort}) IS NULL,${sort} ${options.order==="asc"?"ASC":"DESC"},cr.package_name LIMIT ? OFFSET ?`)
@@ -335,6 +343,8 @@ export async function startIntelligence(env: Env, key: string, runId?: string, f
     SELECT json_extract(value,'$.id'),?,'search',json_extract(value,'$.subject'),?,? FROM json_each(?)`)
     .bind(runId??null,stamp,stamp,JSON.stringify(searchJobs)).run();
   await queueJob(env,`${key}:dispatch`,runId??null,"dispatch",`${key}:`);
+  // Age-only scoring uses saved data and the same queue, even when metrics are reused.
+  await queueJob(env,`${key}:review-priority`,runId??null,"dispatch",JSON.stringify({as_of:stamp.slice(0,10),after:""}));
   return { searches,key,status:"accepted" };
 }
 
@@ -342,6 +352,18 @@ export async function processIntelligenceJob(env: Env, jobId: string, attempts: 
   const job = await env.DB.prepare("SELECT * FROM intelligence_jobs WHERE id=?").bind(jobId).first<Job>();
   if (!job || job.status === "complete") return;
   await env.DB.prepare("UPDATE intelligence_jobs SET status='running',updated_at=? WHERE id=?").bind(now(),jobId).run();
+  if (job.kind === "dispatch" && job.id.endsWith(":review-priority")) {
+    const result = await recalculatePriorityBatch(env, JSON.parse(job.subject));
+    if (result.next_cursor !== null) {
+      await env.DB.prepare("UPDATE intelligence_jobs SET subject=?,result_count=result_count+?,updated_at=? WHERE id=?")
+        .bind(JSON.stringify({as_of:result.as_of,after:result.next_cursor}),result.processed,now(),jobId).run();
+      await env.SCAN_QUEUE.send({kind:"intelligence",jobId});
+    } else {
+      await env.DB.prepare("UPDATE intelligence_jobs SET status='complete',result_count=result_count+?,updated_at=? WHERE id=?")
+        .bind(result.processed,now(),jobId).run();
+    }
+    return;
+  }
   if (job.kind === "dispatch") {
     await enforceRetention(env);
     const planned=await env.DB.prepare("SELECT id FROM intelligence_jobs WHERE status='planned' AND kind IN ('package','search') AND substr(id,1,?)=? ORDER BY id LIMIT 100")
@@ -422,5 +444,6 @@ export async function importReview(env: Env, body: {package_name:string;evidence
       .bind(JSON.stringify(analysis),decision.relationship,decision.relationship === "noise" ? "skipped_noise" : "reused_decision",stamp,body.package_name,...snapshot.values),
   ]);
   if (!results[2].meta.changes) throw new Error("Review evidence changed concurrently; review the current evidence before importing.");
+  await recalculatePackagePriority(env, body.package_name);
   await updatePackageComparisons(env, directoryPackage((await env.DB.prepare("SELECT * FROM competitor_registry WHERE package_name=?").bind(body.package_name).first<RegistryRow>())!));
 }

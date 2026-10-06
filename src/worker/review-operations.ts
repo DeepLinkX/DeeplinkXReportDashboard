@@ -7,6 +7,7 @@ import { syncEvidence } from './evidence-sync.js';
 import { beforePubdevRequest, recordPubdevThrottle, PubdevDeferredError } from './pubdev.js';
 import { isD1DailyQuotaError } from './quota.js';
 import { readmeText } from '../shared/competitor-analysis.js';
+import { recalculatePackagePriority, PriorityConflictError } from './competitor-priority.js';
 
 type Row = Record<string, any>;
 const stamp = () => new Date().toISOString();
@@ -119,6 +120,7 @@ async function restoreLegacyMetrics(env:Env,id:string,record:BootstrapRecord,row
   env.DB.prepare('UPDATE competitor_registry SET score_json=?,downloads_30d=?,likes=?,points=?,max_points=?,metrics_captured_at=? WHERE package_name=? AND metrics_captured_at IS ?').bind(JSON.stringify(merged),merged.downloads_30d,merged.likes,merged.points,merged.max_points,newer?record.metrics_observed_at:row.metrics_captured_at,record.package_name,row.metrics_captured_at),
   env.DB.prepare('INSERT OR IGNORE INTO competitor_metric_observations VALUES(?,?,?)').bind(record.package_name,record.metrics_observed_at,JSON.stringify(incoming)),
  ]);
+ await recalculatePackagePriority(env,record.package_name);
  await event(env,id,`legacy-metrics:${record.package_name}:${record.metrics_observed_at}`,{legacy_metrics_reused:1});
 }
 async function question(env:Env,id:string,name:string,key:string,lane:string,text:string,hash:string|null) {
@@ -355,6 +357,7 @@ export async function processReviewResource(env:Env,id:string,name:string,kind:s
     env.DB.prepare('INSERT OR IGNORE INTO competitor_metric_observations VALUES(?,?,?)').bind(name,captured,JSON.stringify(score)),
     env.DB.prepare('UPDATE review_operation_resources SET missing_json=? WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(JSON.stringify(missing),id,name,kind,version),
    ]);
+   await recalculatePackagePriority(env,name);
   } else if(kind==='metadata'||kind==='documentation') {
    const row=await env.DB.prepare('SELECT * FROM competitor_registry WHERE package_name=?').bind(name).first<Row>();
    const payload=kind==='metadata'?JSON.parse(body):null;
@@ -371,7 +374,7 @@ export async function processReviewResource(env:Env,id:string,name:string,kind:s
    await question(env,id,name,`changelog:${version}`,'changelog_delta','Inspect only relevant additions since the recorded reviewed baseline.',null);
   }
   await finish('complete');
- } catch(error) {if(isD1DailyQuotaError(error))throw error;await finish('unavailable',error instanceof Error?error.message:'Invalid resource');}
+ } catch(error) {if(isD1DailyQuotaError(error)||error instanceof PriorityConflictError)throw error;await finish('unavailable',error instanceof Error?error.message:'Invalid resource');}
 }
 export async function submitReviewResults(env:Env,id:string,body:Row):Promise<unknown> {
  const op=await mutable(env,id);

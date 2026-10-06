@@ -1,4 +1,5 @@
 import { handleReviewOperations } from "./review-operations.js";
+import { recalculatePriorityBatch, PriorityConflictError } from "./competitor-priority.js";
 import { packageNames, policyPreview, processingCounters, syncEvidence } from "./evidence-sync.js";
 import { loadReportArtifactContent } from "./artifacts.js";
 import { reopenReview } from "./review-policy.js";
@@ -397,6 +398,20 @@ async function admin(
   if (!await authorize(request, env)) return errorResponse(401, "Unauthorized.");
   const idempotencyKey = request.headers.get("idempotency-key")?.trim() ?? "";
   if ((request.method !== "GET" && !idempotencyKey) || (idempotencyKey && idempotencyKey.length > 200)) return errorResponse(400, "A bounded Idempotency-Key header is required.");
+  if (path === "/api/v1/admin/competitors/priority/recalculate" && request.method === "POST") {
+    try {
+      const result = await recalculatePriorityBatch(env, await bodyJson<unknown>(request));
+      if (!result.dry_run) await invalidate([MUTABLE_CACHE_TAG]);
+      return json(result, {headers:{"cache-control":"no-store"}});
+    } catch (error) {
+      if (isD1DailyQuotaError(error)) throw error;
+      if (error instanceof PriorityConflictError) {
+        await invalidate([MUTABLE_CACHE_TAG]);
+        return errorResponse(409, error.message);
+      }
+      return errorResponse(400, error instanceof Error ? error.message : "Invalid priority batch.");
+    }
+  }
   if (path === "/api/v1/admin/competitors/review-operations" || path.startsWith("/api/v1/admin/competitors/review-operations/")) {
     const response = await handleReviewOperations(request,env,path,idempotencyKey ?? "read");
     if(request.method === "POST" && /\/(bootstrap|results)$/.test(path)) await invalidate([MUTABLE_CACHE_TAG]);

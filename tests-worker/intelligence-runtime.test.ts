@@ -59,7 +59,7 @@ describe("persistent competitor intelligence",()=>{
   const batch=vi.spyOn(env.SCAN_QUEUE,"sendBatch").mockResolvedValue(undefined);
   await startIntelligence(env,"refresh_test",undefined,false);
   await startIntelligence(env,"refresh_test",undefined,false);
-  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(2);
   await processIntelligenceJob(env,"refresh_test:dispatch",1);
   expect(batch).toHaveBeenCalledTimes(1);
   expect(batch.mock.calls[0][0].length).toBeLessThanOrEqual(100);

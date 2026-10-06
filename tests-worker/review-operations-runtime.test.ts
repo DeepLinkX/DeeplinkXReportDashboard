@@ -62,6 +62,8 @@ it('fetches only score, preserves evidence identity and treats missing downloads
  await processReviewResource(env,o.id,'op_score','metrics','');await processReviewResource(env,o.id,'op_score','metrics','');await scheduleReviewResource(env,o.id,'op_score','metrics');
  expect(fetcher).toHaveBeenCalledTimes(1);expect(String(fetcher.mock.calls[0][0])).toBe('https://pub.dev/api/packages/op_score/score');
  expect(await env.DB.prepare("SELECT downloads_30d,evidence_hash FROM competitor_registry WHERE package_name='op_score'").first()).toEqual({downloads_30d:null,evidence_hash:'a'.repeat(64)});
+ const priority=JSON.parse((await env.DB.prepare("SELECT review_priority_json FROM competitor_registry WHERE package_name='op_score'").first<any>())!.review_priority_json);
+ expect(priority).toMatchObject({status:'partial',inputs:{likes:2,downloads_30d:null},missing_inputs:['downloads_30d','published_at']});
  expect((await reviewOperationStatus(env,o.id) as any).counters.pending_resources).toBe(0);
 });
 it('reuses a successfully captured body after crash before aggregate completion',async()=>{
@@ -98,6 +100,8 @@ it('restores missing legacy metrics with original dates without reopening semant
  await seed('op_legacy_metrics');const o=await op('legacy-metrics');await bootstrapReviewOperation(env,o.id,{packages:[{package_name:'op_legacy_metrics'}]});
  await bootstrapReviewOperation(env,o.id,{metrics_only:true,packages:[{package_name:'op_legacy_metrics',metrics:{downloads_30d:42,likes:7},metrics_observed_at:'2026-09-22T00:00:00Z'}]});
  expect(await env.DB.prepare("SELECT downloads_30d,metrics_captured_at,evidence_hash FROM competitor_registry WHERE package_name='op_legacy_metrics'").first()).toEqual({downloads_30d:42,metrics_captured_at:'2026-09-22T00:00:00Z',evidence_hash:'a'.repeat(64)});
+ const priority=JSON.parse((await env.DB.prepare("SELECT review_priority_json FROM competitor_registry WHERE package_name='op_legacy_metrics'").first<any>())!.review_priority_json);
+ expect(priority).toMatchObject({inputs:{downloads_30d:42,likes:7},source_timestamps:{downloads_30d:'2026-09-22T00:00:00Z',likes:'2026-09-22T00:00:00Z'}});
  expect((await claimReviewPacket(env,o.id,'claim',{reviewer:'A'}) as any).packets).toHaveLength(0);
 });
 it('preserves older score fields when a new valid response omits them',async()=>{

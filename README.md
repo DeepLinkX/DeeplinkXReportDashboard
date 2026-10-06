@@ -380,6 +380,43 @@ node --import tsx scripts/competitors.ts refresh --full
 
 These commands read `DEEPLINKX_VISIBILITY_ADMIN_TOKEN` from the environment and use protected `/api/v1/admin/competitors/review/export`, `/review/import`, and `/refresh` endpoints. Review import expects `package_name`, `evidence_hash`, `product_commit`, `reviewed_by`, and a complete `decision` containing evidence-backed capabilities and migration caveats. Keep packets outside the repository. `refresh --full` explicitly requests supplemental searches; omit it for relevant-package metric refresh only.
 
+### Manual-examination priority
+
+The directory exposes a script-calculated **Review priority** from 0–100. Higher scores prioritize examination as a potential replacement or expansion candidate. Reviewed packages remain eligible. Feature gaps, pub points, classification, and search recurrence are not scoring inputs; inspect action evidence and migration caveats separately before deciding what DeeplinkX can replace. An old release does not establish abandonment, and downloads are package downloads over 30 days, not users or demand.
+
+Version `review-priority-v1` uses:
+
+```text
+50 × downloads_30d / (downloads_30d + 1813)
++ 30 × likes / (likes + 75)
++ 20 × min(max(release_age_days, 0) / 365, 1)
+```
+
+The fixed references **1,813 downloads and 75 likes** are the nearest-rank 90th percentiles among 240 direct competitors with stored metrics in production D1 on October 6, 2026. They earn half of their respective component maximums; increasing counts keep adding points with diminishing increases. These references do not change with filters, package arrivals, or refreshes. Any future recalibration must use a new calculation version. Age is calculated against UTC midnight of the scoring date, and the total is rounded to two decimals after summing unrounded components.
+
+At that date, `store_redirect` (83,616 downloads, 295 likes, latest release February 13, 2025) scores **92.86**, first among 242 registered direct competitors. Other saved-observation examples: `maps_launcher` 89.42, `open_store` 85.10, `map_launcher` 81.19, `whatsapp_unilink` 80.86, and `whatsapp_share` 34.09. This is a dated calibration example, not a permanent ranking. `store_redirect` has saved Android/iOS store-page overlap; automatic current-app identification and parameter differences still require examination.
+
+Migration `0010_competitor_review_priority.sql` adds stored totals/details and a sorting index. Input changes invalidate older calculations, preventing interrupted collectors from serving a score bound to obsolete data. Metadata, metric, evidence-sync, review-import and legacy-metric updates recalculate scores from the saved inputs. Existing competitor refresh workflows also enqueue bounded score-only dispatch jobs on the same Queue to update release age, including packages whose metrics are reused. Cron expressions and upstream freshness windows remain unchanged.
+
+To preview or recalculate all registered candidates, with the normal admin token already loaded:
+
+```bash
+npx tsx scripts/competitors.ts score --dry-run
+npx tsx scripts/competitors.ts score
+```
+
+The script calls `POST /api/v1/admin/competitors/priority/recalculate` sequentially. Each request accepts `{ "as_of": "YYYY-MM-DD", "after": "package_name", "dry_run": true }` (all optional), examines at most 100 packages ordered by name, and returns `next_cursor` or `null` when complete. It uses existing observations only: no pub.dev fetches, new audits, semantic reviews, or immutable-report changes. Dry runs write nothing and return calculation previews. Real runs return counts and invalidate mutable public caches. Replaying the same cursor/date is safe; older-dated passes cannot overwrite newer calculations. Concurrent input changes stop the batch with `409`; replay that batch from its checkpoint. Daily quota exhaustion stops the script with `503`, without an automatic retry.
+
+Before each request, the script prints a credential-free resume command to stderr. After a failure or interruption, resume with the last printed cursor and the same date/mode, for example:
+
+```bash
+npx tsx scripts/competitors.ts score --as-of 2026-10-06 --after open_store
+```
+
+If retaining output or checkpoints, keep them outside the repository. `--after` requires `--as-of` to avoid silently changing the scoring date on resumption. Queue batches preserve their cursor in the existing intelligence job and use normal quota/retry recovery.
+
+`GET /api/v1/competitors?sort=priority&order=desc` sorts the full filtered registry before pagination; ascending also works. Missing scores sort last, with package-name tie-breaking. The existing default remains descending downloads, and `sort=score` still means normalized pub points. Directory/detail responses add `review_priority_score` and `review_priority`, including component points, input values, missing inputs, calculation version/date, and individual source-observation timestamps. Missing inputs contribute no points and mark the result partial without redistributing weights; all inputs missing yields an unavailable score. Stale observations remain labeled and do not apply an extra penalty.
+
 Migration `0004_competitor_intelligence.sql` adds the registry, permanent metric observations/discoveries/reviews, and durable background jobs. Public evidence is permanent. Raw pub.dev bodies follow the existing 90-day internal retention policy; they are never committed. Storage estimates include the new tables, and batch dispatch checks storage safeguards.
 
 Migration `0005_competitor_lookup_index.sql` indexes package/status lookups so shared evidence updates do not repeatedly scan the complete classification history.
