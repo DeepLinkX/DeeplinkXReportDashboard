@@ -28,7 +28,7 @@ describe("schema-v3 catalog", () => {
 
   it("keeps both profiles bounded and sentence-free", async () => {
     const value = await catalog();
-    expect(value.selection.profile_counts).toEqual({ pulse: 82, full: 642 });
+    expect(value.selection.profile_counts).toEqual({ pulse: 82, full: 719 });
     expect(value.selection.profile_counts.pulse).toBeLessThanOrEqual(PROFILE_BUDGET.pulse);
     expect(value.selection.profile_counts.full).toBeLessThanOrEqual(PROFILE_BUDGET.full);
     for (const query of value.queries) {
@@ -54,7 +54,7 @@ describe("schema-v3 catalog", () => {
 
   it("uses stable IDs and rejects catalog drift", async () => {
     const value = await catalog();
-    expect(value.catalog_version).toBe("clean-room-v1-4a1641c57fc4da1b");
+    expect(value.catalog_version).toBe("clean-room-v1-a93ec0d67ccb2acd");
     const deepLink = value.queries.find((query) => query.query === "deep link")!;
     expect(deepLink.query_id).toBe(await stableQueryId("  DEEP   LINK ", "raw"));
     expect(await catalogHash(value.queries)).toBe(value.catalog_version);

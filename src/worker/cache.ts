@@ -112,6 +112,13 @@ function publicCacheUrl(requestUrl: URL): URL | null {
     appendRaw(source, url.searchParams, "to");
     return url;
   }
+  if (path === "/api/v1/history/marketing") {
+    const profile = source.get("profile");
+    if (profile !== null && profile !== "full") url.searchParams.set("profile", profile);
+    appendRaw(source, url.searchParams, "from");
+    appendRaw(source, url.searchParams, "to");
+    return url;
+  }
   if (path === "/api/v1/history/summary") {
     appendHistoryProfile(source, url.searchParams);
     appendRaw(source, url.searchParams, "from");
@@ -225,4 +232,26 @@ export async function purgePublicCacheTags(
   } catch (error) {
     return { success: false, detail: error instanceof Error ? error.message : String(error) };
   }
+}
+
+export const HISTORY_TAG = "visibility:history";
+export const COMPETITORS_TAG = "visibility:competitors";
+export const CLASSIFICATIONS_TAG = "visibility:classifications";
+export const DIRECTORY_TAG = "visibility:directory";
+export const competitorTag = (name: string) => "visibility:package:" + name;
+
+// The single consumer coalesces a whole burst into one trailing purge, including
+// the last change even when no more jobs arrive. Expired markers are repairable.
+export async function markCompetitorsDirty(env: Env): Promise<void> {
+  const pending = await env.DB.prepare("SELECT updated_at FROM system_state WHERE key='competitor-purge'").first<string>("updated_at");
+  if (pending && Date.now()-Date.parse(pending)<300_000) return;
+  const token = crypto.randomUUID();
+  await env.SCAN_QUEUE.send({kind:"flush-competitors",token},{delaySeconds:60});
+  await env.DB.prepare("INSERT OR REPLACE INTO system_state(key,value_json,updated_at) VALUES('competitor-purge',?,?)")
+    .bind(JSON.stringify(token),new Date().toISOString()).run();
+}
+
+export async function consumeCompetitorPurge(env: Env, token: string): Promise<boolean> {
+  const pending = await env.DB.prepare("SELECT value_json FROM system_state WHERE key='competitor-purge'").first<string>("value_json");
+  return pending === JSON.stringify(token);
 }

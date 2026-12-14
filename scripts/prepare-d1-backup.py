@@ -174,6 +174,8 @@ def prepare_database(backup, database, migrations_dir, transform_limit):
         fk_errors = connection.execute('PRAGMA foreign_key_check').fetchall()
         if fk_errors:
             raise ValueError(f'Local database has {len(fk_errors)} foreign-key violations')
+        if review_integrity_errors(connection):
+            raise ValueError('Review integrity check failed during preparation')
         return connection, {'backup_sha256': file_sha(backup), 'migrations_added': migration_records,
                             'chunked_artifacts': transformed, 'integrity_check': check}
     except BaseException:
@@ -211,8 +213,53 @@ def ordered_tables(connection):
     return ordered
 
 
+def review_integrity_errors(connection):
+    """Check logical references that SQLite foreign_key_check cannot see."""
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    errors = []
+    if 'review_operations' in tables:
+        snapshots = {}
+        for operation_id, commit, raw in connection.execute(
+                'SELECT id,product_commit,inventory_json FROM review_operations'):
+            try:
+                inventory = json.loads(raw)
+                if not isinstance(inventory, dict):
+                    raise ValueError()
+                if 'inventory_ref' not in inventory:
+                    continue
+                digest = inventory['inventory_ref']
+                if not isinstance(digest, str) or len(digest) != 64 or 'system_state' not in tables:
+                    raise ValueError()
+                if digest not in snapshots:
+                    saved = connection.execute('SELECT value_json FROM system_state WHERE key=?',
+                                               ('review-inventory:' + digest,)).fetchone()
+                    if not saved or sha_bytes(saved[0].encode('utf-8')) != digest:
+                        raise ValueError()
+                    snapshot = json.loads(saved[0])
+                    if not isinstance(snapshot, dict) or not isinstance(snapshot.get('capabilities'), list):
+                        raise ValueError()
+                    snapshots[digest] = (snapshot.get('id'), snapshot.get('product_commit'))
+                if snapshots[digest] != (inventory.get('id'), commit):
+                    raise ValueError()
+            except (ValueError, TypeError):
+                errors.append(f'inventory:{operation_id}')
+    if 'review_operation_artifacts' in tables:
+        previous, expected = None, 0
+        for op_id, fmt, index, content, digest in connection.execute(
+                'SELECT operation_id,format,chunk_index,content,content_hash '
+                'FROM review_operation_artifacts ORDER BY operation_id,format,chunk_index'):
+            if previous != (op_id, fmt):
+                previous, expected = (op_id, fmt), 0
+            if index != expected or sha_bytes(content.encode('utf-8')) != digest:
+                errors.append(f'artifact:{op_id}:{fmt}:{index}')
+            expected = index + 1
+    return errors
+
+
 def export_chunks(connection, output, max_rows, max_bytes):
     output = outside_repo(output)
+    if review_integrity_errors(connection):
+        raise ValueError('Review integrity check failed before export')
     if output.exists() and any(output.iterdir()):
         raise ValueError(f'Refusing non-empty chunk output directory: {output}')
     output.mkdir(parents=True, exist_ok=True)
@@ -280,7 +327,8 @@ def verify_database(database):
                 content = row['content']
             if sha_bytes(content.encode('utf-8')) != row['content_hash']:
                 broken.append(row['id'])
-        return {'integrity_check': integrity, 'foreign_key_errors': len(fk), 'artifact_hash_errors': broken}
+        return {'integrity_check': integrity, 'foreign_key_errors': len(fk), 'artifact_hash_errors': broken,
+                'review_integrity_errors': review_integrity_errors(connection)}
     finally:
         connection.close()
 
@@ -453,7 +501,11 @@ def main():
     elif args.command == 'import':
         raise SystemExit(import_chunks(args))
     else:
-        print(json.dumps(verify_database(args.database)))
+        result = verify_database(args.database)
+        print(json.dumps(result))
+        if result['integrity_check'] != 'ok' or any(result[key] for key in (
+                'foreign_key_errors', 'artifact_hash_errors', 'review_integrity_errors')):
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':

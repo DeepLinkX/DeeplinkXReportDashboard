@@ -1,10 +1,9 @@
-import { NOISE_TERMS, normalize, semanticText, sha256Hex } from "../shared/catalog.js";
+import { NOISE_TERMS, normalize, semanticText, sha256Hex, stableJson } from "../shared/catalog.js";
 import type { RecommendationClass } from "../shared/types.js";
-import { storeReportArtifact } from "./artifacts.js";
+import { storeReportArtifact, loadReportArtifactContent } from "./artifacts.js";
 import {
   aggregateCompetitors,
   ensureCompetitorClassifications,
-  upsertCompetitors,
   type CompetitorRow,
 } from "./competitors.js";
 
@@ -135,19 +134,6 @@ export function recommendation(
     rationale: "The phrase appears in published metadata, but other packages rank ahead or DeeplinkX is absent at the completed depth.",
     evidence_json: JSON.stringify({ rank: query.rank, completed_depth: query.requested_depth, published_metadata_match: true }),
   };
-}
-
-async function replaceRecommendations(
-  env: Env,
-  runId: string,
-  recommendations: RecommendationRow[],
-): Promise<void> {
-  await env.DB.prepare("DELETE FROM recommendations WHERE run_id = ?").bind(runId).run();
-  const statements = recommendations.map((row) => env.DB.prepare(
-    `INSERT INTO recommendations (run_id, query_id, class, priority, rationale, evidence_json)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  ).bind(runId, row.query_id, row.class, row.priority, row.rationale, row.evidence_json));
-  for (let index = 0; index < statements.length; index += 75) await env.DB.batch(statements.slice(index, index + 75));
 }
 
 function coverage(queries: QueryRow[]): { total: number; top_1: number; top_3: number; top_10: number } {
@@ -317,37 +303,182 @@ async function storeArtifact(
   });
 }
 
-export async function finalizeRun(env: Env, runId: string): Promise<void> {
-  const run = await env.DB.prepare("SELECT * FROM runs WHERE id = ?").bind(runId).first<RunRow>();
-  if (!run) throw new Error(`Unknown run ${runId}.`);
-  if (run.report_materialized) return;
-  const queryResult = await env.DB.prepare("SELECT * FROM run_queries WHERE run_id = ? ORDER BY lane, query").bind(runId).all<QueryRow>();
-  const queries = queryResult.results;
-  if (queries.length !== run.query_count) throw new Error(`Run ${runId} has an incomplete query definition set.`);
-  const snapshot = await env.DB.prepare(
-    "SELECT * FROM package_snapshots WHERE run_id = ? ORDER BY captured_at DESC LIMIT 1",
-  ).bind(runId).first<SnapshotRow>();
-  const publishedText = `${env.PACKAGE_NAME} ${snapshot?.published_description ?? ""} ${JSON.parse(snapshot?.published_topics_json ?? "[]").join(" ")}`;
-  const repositoryText = `${env.PACKAGE_NAME} ${snapshot?.repository_description ?? ""}`;
-  const recommendations = queries
-    .filter((query) => query.status === "complete")
-    .map((query) => ({ query_id: query.query_id, ...recommendation(query, publishedText, repositoryText) }))
-    .sort((left, right) => left.priority - right.priority || left.query_id.localeCompare(right.query_id));
-  const competitors = await aggregateCompetitors(env, runId);
-  await upsertCompetitors(env, runId, competitors);
-  await replaceRecommendations(env, runId, recommendations);
-  if (run.profile === "full") await ensureCompetitorClassifications(env, runId);
-  const base = `pubdev_keyword_visibility_${run.profile}_${run.report_date}`;
-  await storeArtifact(env, runId, "markdown", `${base}.md`, "text/markdown; charset=utf-8", renderMarkdown(run, queries, snapshot, competitors, recommendations));
-  await storeArtifact(env, runId, "csv", `${base}.csv`, "text/csv; charset=utf-8", reportCsv(queries));
-  await storeArtifact(env, runId, "json", `${base}.json`, "application/json; charset=utf-8", reportJson(run, queries, snapshot, competitors, recommendations));
 
-  const now = new Date().toISOString();
-  const finalStatus = run.failed_count ? "incomplete" : "complete";
-  await env.DB.prepare(
-    `UPDATE runs SET status = ?, effective_depth = requested_depth, report_materialized = 1,
-      completed_at = ?, updated_at = ?, error_summary = CASE WHEN failed_count > 0
-        THEN failed_count || ' query messages failed; failed rows remain INCOMPLETE.' ELSE NULL END
-     WHERE id = ?`,
-  ).bind(finalStatus, now, now, runId).run();
+type ArtifactType = "markdown" | "csv" | "json";
+const formats: ArtifactType[] = ["markdown", "csv", "json"];
+type Phase = "fingerprint" | "prepare" | "markdown" | "csv" | "json" | "publish" | "classify" | "intelligence" | "done";
+interface FinalizationState {
+  version: 1; revision: number; mode: "routine" | "publication_only"; phase: Phase;
+  inputHash?: string; preparationHash?: string; publication?: Record<string, unknown>;
+  verified: Partial<Record<ArtifactType, string>>; blocked?: string;
+}
+interface ArtifactRow { id: string; artifact_type: ArtifactType; content: string; content_hash: string; content_storage: "inline" | "chunked"; }
+export class FinalizationError extends Error {
+  constructor(message: string, readonly status = 409) { super(message); }
+}
+class CheckpointConflict extends Error {}
+const stateKey = (id: string) => `finalize:${id}`;
+async function readState(env: Env, id: string): Promise<FinalizationState | null> {
+  const row = await env.DB.prepare("SELECT value_json FROM system_state WHERE key=?").bind(stateKey(id)).first<{value_json:string}>();
+  return row ? JSON.parse(row.value_json) as FinalizationState : null;
+}
+async function initialState(env: Env, id: string): Promise<FinalizationState> {
+  await env.DB.prepare("INSERT OR IGNORE INTO system_state(key,value_json,updated_at) VALUES(?,?,?)")
+    .bind(stateKey(id), JSON.stringify({version:1,revision:0,mode:"routine",phase:"fingerprint",verified:{}}), new Date().toISOString()).run();
+  return (await readState(env,id))!;
+}
+async function saveState(env: Env, id: string, previous: FinalizationState, next: FinalizationState): Promise<void> {
+  next.revision = previous.revision + 1;
+  const changed = await env.DB.prepare("UPDATE system_state SET value_json=?,updated_at=? WHERE key=? AND json_extract(value_json,'$.revision')=?")
+    .bind(JSON.stringify(next),new Date().toISOString(),stateKey(id),previous.revision).run();
+  if (!changed.meta.changes) throw new CheckpointConflict("Finalization checkpoint changed; retry the saved phase.");
+}
+async function inputs(env: Env, id: string) {
+  const run = await env.DB.prepare("SELECT * FROM runs WHERE id=?").bind(id).first<RunRow>();
+  if (!run) throw new FinalizationError("Unknown run.",404);
+  const queries = (await env.DB.prepare("SELECT * FROM run_queries WHERE run_id=? ORDER BY lane,query,query_id").bind(id).all<QueryRow>()).results;
+  if (!run.query_count || queries.length !== run.query_count || queries.some(q=> !["complete","failed"].includes(q.status))) throw new FinalizationError("The saved scan has missing or nonterminal queries.");
+  const snapshot = await env.DB.prepare("SELECT * FROM package_snapshots WHERE run_id=? ORDER BY captured_at DESC LIMIT 1").bind(id).first<SnapshotRow>();
+  const completed = queries.filter(q=>q.status==="complete").length;
+  return {run,queries,snapshot,completed,failed:queries.length-completed};
+}
+async function fingerprint(env: Env, data: Awaited<ReturnType<typeof inputs>>): Promise<string> {
+  const {run,queries,snapshot}=data;
+  const positions = (await env.DB.prepare("SELECT query_id,package_name,position,page FROM search_positions WHERE run_id=? ORDER BY query_id,package_name").bind(run.id).all()).results;
+  const observations = queries.map(q=>Object.fromEntries(Object.entries(q).filter(([key])=> !["retry_count","error_code","error_message","updated_at","started_at","completed_at"].includes(key))));
+  return sha256Hex(JSON.stringify({run:{id:run.id,profile:run.profile,report_date:run.report_date,catalog_version:run.catalog_version,requested_depth:run.requested_depth,query_count:run.query_count},observations,positions,snapshot}));
+}
+async function prepared(env: Env,id:string) {
+  const recommendations=(await env.DB.prepare("SELECT query_id,class,priority,rationale,evidence_json FROM recommendations WHERE run_id=? ORDER BY priority,query_id").bind(id).all<RecommendationRow>()).results;
+  const competitors=(await env.DB.prepare("SELECT package_name,occurrence_count,best_rank,median_rank,category FROM competitors WHERE run_id=? ORDER BY occurrence_count DESC,best_rank,package_name").bind(id).all<CompetitorRow>()).results;
+  return {recommendations,competitors};
+}
+async function prepare(env: Env, data: Awaited<ReturnType<typeof inputs>>) {
+  const {run,queries,snapshot}=data;
+  const published=`${env.PACKAGE_NAME} ${snapshot?.published_description ?? ""} ${JSON.parse(snapshot?.published_topics_json ?? "[]").join(" ")}`;
+  const repository=`${env.PACKAGE_NAME} ${snapshot?.repository_description ?? ""}`;
+  const expected = {recommendations:queries.filter(q=>q.status==="complete").map(q=>({query_id:q.query_id,...recommendation(q,published,repository)})).sort((a,b)=>a.priority-b.priority||a.query_id.localeCompare(b.query_id)),competitors:await aggregateCompetitors(env,run.id)};
+  const existing = await prepared(env,run.id);
+  for (const [key,idKey] of [["recommendations","query_id"],["competitors","package_name"]] as const) {
+    const expectedRows = new Map<string,string>(expected[key].map(row=>[String((row as unknown as Record<string,unknown>)[idKey]),stableJson(row)]));
+    for (const row of existing[key]) if (expectedRows.get(String((row as unknown as Record<string,unknown>)[idKey])) !== stableJson(row)) throw new FinalizationError(`Conflicting saved ${key}; historical evidence was preserved.`);
+  }
+  const recommendationIds=new Set(existing.recommendations.map(row=>row.query_id));
+  const competitorIds=new Set(existing.competitors.map(row=>row.package_name));
+  const statements = expected.recommendations.filter(row=>!recommendationIds.has(row.query_id)).map(r=>env.DB.prepare("INSERT OR IGNORE INTO recommendations(run_id,query_id,class,priority,rationale,evidence_json) VALUES(?,?,?,?,?,?)").bind(run.id,r.query_id,r.class,r.priority,r.rationale,r.evidence_json));
+  statements.push(...expected.competitors.filter(row=>!competitorIds.has(row.package_name)).map(c=>env.DB.prepare("INSERT OR IGNORE INTO competitors(run_id,package_name,occurrence_count,best_rank,median_rank,category) VALUES(?,?,?,?,?,?)").bind(run.id,c.package_name,c.occurrence_count,c.best_rank,c.median_rank,c.category)));
+  for(let offset=0;offset<statements.length;offset+=75) await env.DB.batch(statements.slice(offset,offset+75));
+  if(stableJson(await prepared(env,run.id))!==stableJson(expected)) throw new FinalizationError("Preparation records do not match the saved scan.");
+  return sha256Hex(stableJson(expected));
+}
+
+export async function requestFinalization(env: Env, id: string): Promise<"accepted"|"complete"> {
+  const run=await env.DB.prepare("SELECT status,report_materialized FROM runs WHERE id=?").bind(id).first<{status:string;report_materialized:number}>();
+  if(!run) throw new FinalizationError("Unknown run.",404);
+  if(run.status==="complete"&&run.report_materialized) return "complete";
+  if(run.report_materialized || !["running","incomplete","finalizing","queued"].includes(run.status)) throw new FinalizationError("This run is not eligible for publication recovery.");
+  const data=await inputs(env,id);
+  if(data.failed) throw new FinalizationError("Recovery requires every query to be complete.");
+  for(let attempt=0;attempt<5;attempt++) {
+    const state=await readState(env,id)??await initialState(env,id);
+    if(state.blocked) throw new FinalizationError(state.blocked);
+    try {await saveState(env,id,state,{...state,mode:"publication_only"});break;}
+    catch(error) {if(!(error instanceof CheckpointConflict)||attempt===4)throw error;}
+  }
+  try {await env.SCAN_QUEUE.send({kind:"finalize-run",runId:id});}
+  catch {throw new FinalizationError("Finalization could not be queued. Retry with the same Idempotency-Key.",503);}
+  await env.DB.prepare("UPDATE runs SET status='finalizing' WHERE id=? AND report_materialized=0").bind(id).run();
+  return "accepted";
+}
+
+export async function finalizeRun(env: Env, id: string, attempt = 1): Promise<{pending:boolean;published:boolean;followup?:"intelligence"}> {
+  const run=await env.DB.prepare("SELECT report_materialized FROM runs WHERE id=?").bind(id).first<{report_materialized:number}>();
+  if(!run) throw new FinalizationError("Unknown run.",404);
+  let state=await readState(env,id);
+  if(!state&&run.report_materialized) return {pending:false,published:false};
+  state??=await initialState(env,id);
+  if(state.blocked||state.phase==="done")return {pending:false,published:false};
+  const next:FinalizationState={...state,verified:{...state.verified}};
+  let bytes:number|undefined;
+  console.log(JSON.stringify({event:"finalization-start",run_id:id,phase:state.phase,attempt}));
+  try {
+    if(state.phase==="classify"||state.phase==="intelligence") {
+      // Recheck the monotonic recovery flag immediately before optional scheduling.
+      const current=await readState(env,id);
+      if(current?.revision!==state.revision)throw new CheckpointConflict("Recovery mode changed.");
+      if(state.mode==="routine") {
+        if(state.phase==="classify") {
+          const profile=await env.DB.prepare("SELECT profile FROM runs WHERE id=?").bind(id).first<{profile:string}>();
+          if(profile?.profile==="full")await ensureCompetitorClassifications(env,id);
+        } else {
+          const published=await env.DB.prepare("SELECT status FROM runs WHERE id=?").bind(id).first<{status:string}>();
+          if(published?.status==="complete")return {pending:false,published:false,followup:"intelligence"};
+        }
+      }
+      next.phase=state.mode==="publication_only"||state.phase==="intelligence"?"done":"intelligence";
+    } else {
+      const data=await inputs(env,id);
+      if(state.mode==="publication_only"&&data.failed)throw new FinalizationError("Recovery observations are no longer fully complete.");
+      if(state.phase==="fingerprint") {
+        const hash=await fingerprint(env,data);
+        if(state.inputHash&&state.inputHash!==hash)throw new FinalizationError("Saved report inputs changed.");
+        next.inputHash=hash;next.phase="prepare";
+      } else if(state.phase==="prepare") {
+        next.preparationHash=await prepare(env,data);next.phase="markdown";
+      } else if(state.phase==="publish") {
+        if(await fingerprint(env,data)!==state.inputHash)throw new FinalizationError("Saved report inputs changed before publication.");
+        if(await sha256Hex(stableJson(await prepared(env,id)))!==state.preparationHash)throw new FinalizationError("Prepared report records changed.");
+        const manifest=(await env.DB.prepare("SELECT artifact_type,content_hash FROM report_artifacts WHERE run_id=? AND artifact_type IN ('markdown','csv','json')").bind(id).all<{artifact_type:ArtifactType;content_hash:string}>()).results;
+        if(formats.some(type=>!state.verified[type]||manifest.find(r=>r.artifact_type===type)?.content_hash!==state.verified[type]))throw new FinalizationError("Verified artifact manifest changed.");
+        if(!state.publication)throw new FinalizationError("Publication metadata is missing.");
+        next.phase=state.mode==="publication_only"?"done":"classify";next.revision=state.revision+1;
+        const p=state.publication;
+        const result=await env.DB.batch([
+          env.DB.prepare("UPDATE runs SET status=?,effective_depth=?,completed_count=?,failed_count=?,completed_at=?,updated_at=?,error_summary=?,report_materialized=1 WHERE id=? AND report_materialized=0 AND EXISTS(SELECT 1 FROM system_state WHERE key=? AND json_extract(value_json,'$.revision')=?)").bind(p.status,p.effective_depth,p.completed_count,p.failed_count,p.completed_at,p.updated_at,p.error_summary,id,stateKey(id),state.revision),
+          env.DB.prepare("UPDATE system_state SET value_json=?,updated_at=? WHERE key=? AND json_extract(value_json,'$.revision')=?").bind(JSON.stringify(next),new Date().toISOString(),stateKey(id),state.revision),
+        ]);
+        if(!result[1].meta.changes)throw new CheckpointConflict("Publication checkpoint changed.");
+        console.log(JSON.stringify({event:"finalization-complete",run_id:id,phase:state.phase,attempt}));
+        return {pending:next.phase!=="done",published:true};
+      } else {
+        const type=state.phase;
+        const artifact=await env.DB.prepare("SELECT id,artifact_type,content,content_hash,content_storage FROM report_artifacts WHERE run_id=? AND artifact_type=?").bind(id,type).first<ArtifactRow>();
+        if(artifact) {
+          const content=await loadReportArtifactContent(env,artifact);bytes=new TextEncoder().encode(content).byteLength;
+          next.verified[type]=artifact.content_hash;
+          next.phase=formats[formats.indexOf(type)+1]??"publish";
+          if(type==="json"&&!next.publication)throw new FinalizationError("Existing JSON has no frozen publication metadata; inspect before recovery.");
+        } else {
+          if(type==="json"&&!state.publication) {
+            const timestamp=new Date().toISOString();
+            await saveState(env,id,state,{...next,publication:{report_materialized:1,status:data.failed?"incomplete":"complete",effective_depth:data.run.requested_depth,completed_count:data.completed,failed_count:data.failed,completed_at:timestamp,updated_at:timestamp,error_summary:data.failed?`${data.failed} query messages failed; failed rows remain INCOMPLETE.`:null}});
+            return {pending:true,published:false};
+          }
+          const saved=await prepared(env,id);
+          if(await sha256Hex(stableJson(saved))!==state.preparationHash)throw new FinalizationError("Prepared report records changed.");
+          const projected={...data.run,...state.publication};
+          const content=type==="markdown"?renderMarkdown({...data.run,completed_count:data.completed,failed_count:data.failed},data.queries,data.snapshot,saved.competitors,saved.recommendations):type==="csv"?reportCsv(data.queries):reportJson(projected,data.queries,data.snapshot,saved.competitors,saved.recommendations);
+          bytes=new TextEncoder().encode(content).byteLength;
+          const base=`pubdev_keyword_visibility_${data.run.profile}_${data.run.report_date}`;
+          await storeArtifact(env,id,type,`${base}.${type==="markdown"?"md":type}`,type==="json"?"application/json; charset=utf-8":`text/${type==="markdown"?"markdown":"csv"}; charset=utf-8`,content);
+          // Stay on this phase: the next delivery validates the persisted bytes.
+        }
+      }
+    }
+    await saveState(env,id,state,next);
+    console.log(JSON.stringify({event:"finalization-complete",run_id:id,phase:state.phase,attempt,bytes}));
+    return {pending:next.phase!=="done",published:false};
+  } catch(error) {
+    if(error instanceof FinalizationError || (error instanceof Error&&/hash verification/.test(error.message))) {
+      const reason=(error as Error).message;
+      await saveState(env,id,state,{...next,blocked:reason});
+      await env.DB.prepare("UPDATE runs SET status='incomplete',error_summary=? WHERE id=? AND report_materialized=0").bind(reason,id).run();
+    }
+    throw error;
+  }
+}
+
+export async function finishIntelligencePhase(env:Env,id:string):Promise<void> {
+  const state=await readState(env,id);
+  if(state?.phase==="intelligence")await saveState(env,id,state,{...state,phase:"done"});
 }

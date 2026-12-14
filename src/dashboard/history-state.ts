@@ -19,7 +19,7 @@ export function isUtcDate(value: string): boolean {
 }
 
 export function parseHistoryView(params: URLSearchParams): HistoryViewState {
-  const profile = params.get("profile") === "full" ? "full" : "pulse";
+  const profile = params.get("profile") === "pulse" ? "pulse" : "full";
   const requestedRange = params.get("range");
   const range: HistoryRange = requestedRange && ["30d", "90d", "1y", "all", "custom"].includes(requestedRange)
     ? requestedRange as HistoryRange

@@ -1,3 +1,5 @@
+import { workflowPage, workflowHealth, recoverWorkflow, RecoveryInputError } from "./workflows.js";
+import { requestFinalization, FinalizationError } from "./reports.js";
 import { handleReviewOperations } from "./review-operations.js";
 import { recalculatePriorityBatch, PriorityConflictError } from "./competitor-priority.js";
 import { packageNames, policyPreview, processingCounters, syncEvidence } from "./evidence-sync.js";
@@ -10,7 +12,7 @@ import { directoryResponse, packageResponse, exportReview, importReview, startPa
 import { canonicalizePackageSnapshots, compareQuerySets, type MovementQuery } from "../shared/movement.js";
 import { activateBundledCatalog, syncCatalog } from "./catalog-store.js";
 import type { LegacyImportPayload } from "../shared/types.js";
-import { HistoryInputError, historyEvents, historySummary, validUtcDate } from "./history.js";
+import { HistoryInputError, historyEvents, historySummary, historyMarketing, validUtcDate } from "./history.js";
 import { importLegacyDocument } from "./legacy-import.js";
 import { enforceRetention, retentionState } from "./retention.js";
 import { resumeFinalizers } from "./run-service.js";
@@ -20,7 +22,7 @@ import {
   reportedCompetitors,
 } from "./competitors.js";
 import {
-  MUTABLE_CACHE_TAG,
+  MUTABLE_CACHE_TAG, HISTORY_TAG, COMPETITORS_TAG, DIRECTORY_TAG, CLASSIFICATIONS_TAG, competitorTag,
   runCacheTag,
   withPublicCache,
 } from "./cache.js";
@@ -131,7 +133,10 @@ async function summary(env: Env): Promise<Response> {
     package_snapshot: snapshot,
     recommendations: recommendations.results,
     catalog_sync: catalogState ? { ...JSON.parse(catalogState.value_json), updated_at: catalogState.updated_at } : null,
-    storage,
+    storage: {
+      capacity_ratio: storage.capacity_ratio, retain_raw: storage.retain_raw, pause_full: storage.pause_full,
+      last_pruned_at: storage.last_pruned_at, warning: storage.warning,
+    },
     interpretation: "Rank is bounded pub.dev visibility, not search volume, traffic, conversion, popularity, revenue, or demand.",
   });
 }
@@ -378,7 +383,7 @@ async function runScopedResponse(
   }
   const materialized = Boolean(run?.report_materialized);
   if (mutableDerived) {
-    return withPublicCache(response, "mutable", [MUTABLE_CACHE_TAG, runCacheTag(runId)]);
+    return withPublicCache(response, "mutable", [COMPETITORS_TAG, CLASSIFICATIONS_TAG, runCacheTag(runId)]);
   }
   return withPublicCache(
     response,
@@ -398,15 +403,36 @@ async function admin(
   if (!await authorize(request, env)) return errorResponse(401, "Unauthorized.");
   const idempotencyKey = request.headers.get("idempotency-key")?.trim() ?? "";
   if ((request.method !== "GET" && !idempotencyKey) || (idempotencyKey && idempotencyKey.length > 200)) return errorResponse(400, "A bounded Idempotency-Key header is required.");
+  if (path === "/api/v1/admin/workflows" && request.method === "GET") {
+    const params = new URL(request.url).searchParams;
+    const list = params.get("list");
+    try {
+      const data = list ? await workflowPage(env,list,Number(params.get("after") ?? 0)) : await workflowHealth(env);
+      return json(data,{headers:{"cache-control":"no-store"}});
+    } catch (error) {
+      if (error instanceof RecoveryInputError) return errorResponse(400,error.message);
+      throw error;
+    }
+  }
+  if (path === "/api/v1/admin/workflows/recover" && request.method === "POST") {
+    try {
+      const result = await recoverWorkflow(env,await bodyJson(request),idempotencyKey);
+      return json(result,{headers:{"cache-control":"no-store"}});
+    } catch (error) {
+      if (error instanceof SyntaxError || error instanceof RecoveryInputError) return errorResponse(400,"Invalid recovery selection or key.");
+      if (isD1DailyQuotaError(error)) throw error;
+      return errorResponse(503,"Could not finish recovery. Verify status and retry with the same key.");
+    }
+  }
   if (path === "/api/v1/admin/competitors/priority/recalculate" && request.method === "POST") {
     try {
       const result = await recalculatePriorityBatch(env, await bodyJson<unknown>(request));
-      if (!result.dry_run) await invalidate([MUTABLE_CACHE_TAG]);
+      if (!result.dry_run) await invalidate([COMPETITORS_TAG]);
       return json(result, {headers:{"cache-control":"no-store"}});
     } catch (error) {
       if (isD1DailyQuotaError(error)) throw error;
       if (error instanceof PriorityConflictError) {
-        await invalidate([MUTABLE_CACHE_TAG]);
+        await invalidate([COMPETITORS_TAG]);
         return errorResponse(409, error.message);
       }
       return errorResponse(400, error instanceof Error ? error.message : "Invalid priority batch.");
@@ -414,7 +440,7 @@ async function admin(
   }
   if (path === "/api/v1/admin/competitors/review-operations" || path.startsWith("/api/v1/admin/competitors/review-operations/")) {
     const response = await handleReviewOperations(request,env,path,idempotencyKey ?? "read");
-    if(request.method === "POST" && /\/(bootstrap|results)$/.test(path)) await invalidate([MUTABLE_CACHE_TAG]);
+    if(request.method === "POST" && /\/(bootstrap|results)$/.test(path)) await invalidate([COMPETITORS_TAG]);
     return response;
   }
   if (request.method === "POST" && ["/api/v1/admin/competitors/policy/preview","/api/v1/admin/competitors/policy/reopen","/api/v1/admin/competitors/evidence/sync","/api/v1/admin/competitors/processing"].includes(path)) {
@@ -430,7 +456,7 @@ async function admin(
           result = await reopenReview(env,names,body.reason.trim());
         } else result = await policyPreview(env,names);
       }
-      if (path.endsWith("/sync") || path.endsWith("/reopen")) await invalidate([MUTABLE_CACHE_TAG]);
+      if ((path.endsWith("/sync") && !(result as {dry_run:boolean}).dry_run) || path.endsWith("/reopen")) await invalidate([COMPETITORS_TAG]);
       return json(result,{headers:{"cache-control":"no-store"}});
     } catch (error) {if(isD1DailyQuotaError(error)) throw error;return errorResponse(400,error instanceof Error?error.message:"Invalid policy request.");}
   }
@@ -438,7 +464,7 @@ async function admin(
     try {
       const body = await bodyJson<{packages:string[]}>(request);
       const result = await startPackageRefresh(env,idempotencyKey,packageNames(body.packages));
-      await invalidate([MUTABLE_CACHE_TAG]);
+      await invalidate([COMPETITORS_TAG]);
       return json(result,{headers:{"cache-control":"no-store"}});
     } catch (error) { if(isD1DailyQuotaError(error)) throw error; return errorResponse(400,error instanceof Error?error.message:"Invalid package refresh."); }
   }
@@ -446,7 +472,7 @@ async function admin(
     const body = await bodyJson<{run_id?:string; full?:boolean}>(request);
     if ((body.run_id !== undefined && (typeof body.run_id !== "string" || !body.run_id.trim() || body.run_id.length > 200)) || (body.full !== undefined && typeof body.full !== "boolean")) return errorResponse(400,"Invalid refresh scope.");
     const result = await admitStartup(env,await startupMessage({type:"refresh",runId:body.run_id?.trim(),full:body.full??true},idempotencyKey));
-    await invalidate([MUTABLE_CACHE_TAG]);
+    await invalidate([COMPETITORS_TAG]);
     return json(result.body,{status:result.status,headers:{"cache-control":"no-store"}});
   }
   if (path === "/api/v1/admin/competitors/review/export" && request.method === "POST") {
@@ -458,8 +484,9 @@ async function admin(
   }
   if (path === "/api/v1/admin/competitors/review/import" && request.method === "POST") {
     try {
-      await importReview(env,await bodyJson<Parameters<typeof importReview>[1]>(request));
-      await invalidate([MUTABLE_CACHE_TAG]);
+      const review = await bodyJson<Parameters<typeof importReview>[1]>(request);
+      await importReview(env,review);
+      await invalidate([DIRECTORY_TAG,CLASSIFICATIONS_TAG,competitorTag(review.package_name)]);
       return json({status:"reviewed"},{headers:{"cache-control":"no-store"}});
     } catch (error) {if(isD1DailyQuotaError(error)) throw error;return errorResponse(400,error instanceof Error?error.message:"Invalid review request.");}
   }
@@ -469,13 +496,17 @@ async function admin(
       if (!body || !Array.isArray(body.reviews)) return errorResponse(400, "reviews must be an array.");
       packageNames(body.reviews.map(review => review?.package_name));
       const results: Array<{ package_name: string; status: "reviewed" | "conflict"; reason?: string }> = [];
+      const invalidateReviewed = async () => {
+        const tags = results.filter(item => item.status === "reviewed").map(item => competitorTag(item.package_name));
+        if (tags.length) await invalidate([DIRECTORY_TAG,CLASSIFICATIONS_TAG,...tags]);
+      };
       for (const review of body.reviews) {
         try {
           await importReview(env, review);
           results.push({ package_name: review.package_name, status: "reviewed" });
         } catch (error) {
           if (isD1DailyQuotaError(error)) {
-            if (results.some(result => result.status === "reviewed")) await invalidate([MUTABLE_CACHE_TAG]);
+            await invalidateReviewed();
             throw error;
           }
           const reason = error instanceof Error ? error.message : "";
@@ -484,15 +515,20 @@ async function admin(
           results.push({ package_name: review.package_name, status: "conflict", reason });
         }
       }
-      if (results.some(result => result.status === "reviewed")) await invalidate([MUTABLE_CACHE_TAG]);
+      await invalidateReviewed();
       return json({ results }, { headers: { "cache-control": "no-store" } });
     } catch (error) { if (isD1DailyQuotaError(error)) throw error; return errorResponse(400, error instanceof Error ? error.message : "Invalid review batch."); }
+  }
+  const finalizeMatch = path.match(/^\/api\/v1\/admin\/runs\/([^/]+)\/finalize$/);
+  if (finalizeMatch && request.method === "POST") {
+    const status = await requestFinalization(env,finalizeMatch[1]);
+    return json({run_id:finalizeMatch[1],status},{status:status === "complete"?200:202,headers:{"cache-control":"no-store"}});
   }
   if (path === "/api/v1/admin/runs" && request.method === "POST") {
     const body = await bodyJson<{ profile?: AuditProfile }>(request);
     if (body.profile !== "pulse" && body.profile !== "full") return errorResponse(400, "Profile must be pulse or full.");
     const result = await admitStartup(env,await startupMessage({type:"run",profile:body.profile,triggerSource:"manual"},idempotencyKey));
-    await invalidate([MUTABLE_CACHE_TAG]);
+    await invalidate([MUTABLE_CACHE_TAG,HISTORY_TAG]);
     return json(result.body,{status:result.status,headers:{"cache-control":"no-store"}});
   }
   if (path === "/api/v1/admin/catalog/sync" && request.method === "POST") {
@@ -514,7 +550,7 @@ async function admin(
   if (path === "/api/v1/admin/legacy/import" && request.method === "POST") {
     const result = await importLegacyDocument(env, await bodyJson<LegacyImportPayload>(request));
     await invalidate(
-      [MUTABLE_CACHE_TAG],
+      [MUTABLE_CACHE_TAG,HISTORY_TAG,COMPETITORS_TAG],
       "run_id" in result && typeof result.run_id === "string" ? result.run_id : undefined,
     );
     return json(result, { status: result.status === "already-imported" ? 200 : 201, headers: { "cache-control": "no-store" } });
@@ -525,7 +561,7 @@ async function admin(
       return errorResponse(400, "run_id must be a bounded non-empty string when provided.");
     }
     const result = await admitStartup(env,await startupMessage({type:"backfill",runId:body.run_id?.trim()},idempotencyKey));
-    await invalidate([MUTABLE_CACHE_TAG]);
+    await invalidate([COMPETITORS_TAG]);
     return json(result.body,{status:result.status,headers:{"cache-control":"no-store"}});
   }
   return errorResponse(404, "Admin endpoint not found.");
@@ -537,25 +573,34 @@ export async function handlePublicApi(request: Request, env: Env): Promise<Respo
   try {
     if (request.method !== "GET") return errorResponse(405, "Method not allowed.");
     if (path === "/api/v1/competitors") {
-      try { return withPublicCache(json(await directoryResponse(env,url)),"mutable",[MUTABLE_CACHE_TAG]); }
+      try { return withPublicCache(json(await directoryResponse(env,url)),"mutable",[COMPETITORS_TAG,DIRECTORY_TAG]); }
       catch (error) { if(isD1DailyQuotaError(error)) throw error; return errorResponse(400,error instanceof Error?error.message:"Invalid filters."); }
     }
     const packageMatch=path.match(/^\/api\/v1\/competitors\/([a-z][a-z0-9_]*)$/);
     if (packageMatch) {
       const result=await packageResponse(env,packageMatch[1]);
-      return result ? withPublicCache(json(result),"mutable",[MUTABLE_CACHE_TAG]) : errorResponse(404,"Package not found.");
+      return result ? withPublicCache(json(result),"mutable",[COMPETITORS_TAG,competitorTag(packageMatch[1])]) : errorResponse(404,"Package not found.");
     }
     if (path === "/api/v1/summary") return withPublicCache(await summary(env), "live", [MUTABLE_CACHE_TAG]);
     if (path === "/api/v1/runs") return withPublicCache(await runs(env, url), "live", [MUTABLE_CACHE_TAG]);
-    if (path === "/api/v1/stats") return withPublicCache(await packageStats(env, url), "mutable", [MUTABLE_CACHE_TAG]);
+    if (path === "/api/v1/stats") return withPublicCache(await packageStats(env, url), "mutable", [HISTORY_TAG]);
+    if (path === "/api/v1/history/marketing") {
+      const response = withPublicCache(json(await historyMarketing(env,url)), "mutable", [HISTORY_TAG]);
+      response.headers.set("cache-control", "public, max-age=0, must-revalidate");
+      return response;
+    }
     if (path === "/api/v1/history/summary") {
-      return withPublicCache(json(await historySummary(env, url)), "mutable", [MUTABLE_CACHE_TAG]);
+      const response = withPublicCache(json(await historySummary(env, url)), "mutable", [HISTORY_TAG]);
+      response.headers.set("cache-control", "public, max-age=0, must-revalidate");
+      return response;
     }
     if (path === "/api/v1/history/events") {
-      return withPublicCache(json(await historyEvents(env, url)), "mutable", [MUTABLE_CACHE_TAG]);
+      const response = withPublicCache(json(await historyEvents(env, url)), "mutable", [HISTORY_TAG]);
+      response.headers.set("cache-control", "public, max-age=0, must-revalidate");
+      return response;
     }
     if (path === "/api/v1/compare") return withPublicCache(await comparison(env, url), "immutable");
-    if (path === "/api/v1/legacy") return withPublicCache(await legacyArchive(env), "mutable", [MUTABLE_CACHE_TAG]);
+    if (path === "/api/v1/legacy") return withPublicCache(await legacyArchive(env), "mutable", [HISTORY_TAG]);
     const legacyMatch = path.match(/^\/api\/v1\/legacy\/([^/]+)$/);
     if (legacyMatch) return withPublicCache(await legacyArchive(env, legacyMatch[1]), "immutable");
     const runMatch = path.match(/^\/api\/v1\/runs\/([^/]+)$/);
@@ -564,7 +609,7 @@ export async function handlePublicApi(request: Request, env: Env): Promise<Respo
     if (queryMatch) return runScopedResponse(env, queryMatch[1], () => queryRows(env, queryMatch[1], url));
     const historyMatch = path.match(/^\/api\/v1\/queries\/([^/]+)\/history$/);
     if (historyMatch) {
-      return withPublicCache(await queryHistory(env, historyMatch[1], url), "mutable", [MUTABLE_CACHE_TAG]);
+      return withPublicCache(await queryHistory(env, historyMatch[1], url), "mutable", [HISTORY_TAG]);
     }
     const competitorMatch = path.match(/^\/api\/v1\/runs\/([^/]+)\/competitors$/);
     if (competitorMatch) {
@@ -613,6 +658,7 @@ export async function handleUncachedApi(
     return errorResponse(404, "API endpoint not found.");
   } catch (error) {
     if (isD1DailyQuotaError(error)) return path.startsWith("/api/v1/admin/competitors/review-operations") ? json({error:"Cloudflare D1 daily quota reached. Review progress is preserved; stop and await explicit user resumption."},{status:503,headers:{"cache-control":"no-store"}}) : quotaUnavailable();
+    if (error instanceof FinalizationError) return errorResponse(error.status,error.message);
     if (error instanceof StartupQueueUnavailable) return json({error:error.message},{status:503,headers:{"cache-control":"no-store","retry-after":"60"}});
     if (error instanceof PermanentCompetitorError) {
       return errorResponse(error.code.endsWith("idempotency-conflict") ? 409 : 400, error.message);

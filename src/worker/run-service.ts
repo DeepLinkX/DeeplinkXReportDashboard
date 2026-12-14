@@ -10,6 +10,7 @@ const STATEMENT_CHUNK = 75;
 const QUEUE_CHUNK = 100;
 
 interface RunRow {
+  report_materialized: number;
   id: string;
   profile: AuditProfile;
   status: string;
@@ -68,10 +69,11 @@ async function fetchCaptured(
   purpose: string,
   url: string,
 ): Promise<{ response: Response; body: string }> {
-  const saved = await env.DB.prepare("SELECT body,status_code FROM raw_http_bodies WHERE run_id=? AND purpose=? AND status_code BETWEEN 200 AND 299 ORDER BY captured_at DESC LIMIT 1").bind(runId,purpose).first<{body:string;status_code:number}>();
+  const saved = await env.DB.prepare("SELECT body,status_code FROM raw_http_bodies WHERE run_id=? AND purpose=? AND status_code BETWEEN 200 AND 299 AND purpose IN ('package-metadata','score-metadata','package-page','score-page') ORDER BY captured_at DESC LIMIT 1").bind(runId,purpose).first<{body:string;status_code:number}>();
   if (saved) return {response:new Response(saved.body,{status:saved.status_code}),body:saved.body};
   await beforePubdevRequest(env);
   const response = await fetch(url, {
+    signal: AbortSignal.timeout(25_000),
     headers: { accept: purpose.includes("page") ? "text/html" : "application/json", "user-agent": "deeplinkx-visibility/1.0" },
   });
   const length = Number(response.headers.get("content-length") ?? 0);
@@ -81,7 +83,7 @@ async function fetchCaptured(
   await storeRawBody(env, { runId, purpose, sourceUrl: url, response, body });
   if (response.status === 429 || response.status >= 500) {
     const delay = retryDelay(response,1);
-    if (response.status === 429) await recordPubdevThrottle(env,delay,response);
+    if (response.status === 429 || response.headers.has("retry-after")) await recordPubdevThrottle(env,delay,response);
     throw new RetryableScanError(`${purpose} returned HTTP ${response.status}.`,delay,"package-snapshot-upstream");
   }
   if (!response.ok) throw new Error(`${purpose} returned HTTP ${response.status}.`);
@@ -244,6 +246,10 @@ export async function createRun(
     throw error;
   }
 
+  if (input.profile === "full" && retention.measured_bytes) {
+    await env.DB.prepare("INSERT OR IGNORE INTO system_state(key,value_json,updated_at) VALUES(?,?,?)")
+      .bind("full-start:"+runId, JSON.stringify(retention.measured_bytes), now).run();
+  }
   await initializeRun(env,(await existingRun(env,input.idempotencyKey))!,catalog);
   return (await existingRun(env,input.idempotencyKey))!;
 }
@@ -310,6 +316,21 @@ async function initializeRun(env: Env, run: RunRow, catalog: CatalogManifest): P
   await checkpoint("complete",selected.length);
 }
 
+/** Both statements observe the same precondition in a single D1 transaction. */
+export async function finishQuery(
+  env: Env, runId: string, queryId: string, result: "complete" | "failed", transition: D1PreparedStatement,
+): Promise<void> {
+  const counter = result === "complete" ? "completed_count" : "failed_count";
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE runs SET ${counter}=${counter}+1, updated_at=?,
+      status=CASE WHEN status IN ('queued','creating') THEN 'running' ELSE status END
+      WHERE id=? AND report_materialized=0 AND EXISTS (
+        SELECT 1 FROM run_queries WHERE run_id=? AND query_id=? AND status NOT IN ('complete','failed')
+      )`).bind(new Date().toISOString(), runId, runId, queryId),
+    transition,
+  ]);
+}
+
 export async function updateRunProgress(env: Env, runId: string): Promise<void> {
   const now = new Date().toISOString();
   await env.DB.prepare(
@@ -318,36 +339,27 @@ export async function updateRunProgress(env: Env, runId: string): Promise<void> 
       failed_count = (SELECT COUNT(*) FROM run_queries WHERE run_id = ? AND status = 'failed'),
       status = CASE WHEN status IN ('queued', 'creating') THEN 'running' ELSE status END,
       updated_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND report_materialized = 0`,
   ).bind(runId, runId, now, runId).run();
 }
 
 export async function enqueueFinalizerIfReady(env: Env, runId: string): Promise<void> {
-  await updateRunProgress(env, runId);
   const run = await env.DB.prepare("SELECT * FROM runs WHERE id = ?").bind(runId).first<RunRow>();
   if (!run || run.completed_count + run.failed_count !== run.query_count) return;
-  const now = new Date().toISOString();
-  const changed = await env.DB.prepare(
-    `UPDATE runs SET status = 'finalizing', updated_at = ?
-     WHERE id = ? AND status IN ('queued', 'running', 'incomplete') AND report_materialized = 0`,
-  ).bind(now, runId).run();
-  if (!changed.meta.changes) return;
-  try {
-    await env.SCAN_QUEUE.send({ kind: "finalize-run", runId } satisfies AuditQueueMessage);
-  } catch (error) {
-    await env.DB.prepare("UPDATE runs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'finalizing'").bind(now, runId).run();
-    throw error;
-  }
+  if (run.report_materialized || !["queued","running","incomplete","finalizing"].includes(run.status)) return;
+  await env.SCAN_QUEUE.send({kind:"finalize-run",runId} satisfies AuditQueueMessage);
+  await env.DB.prepare("UPDATE runs SET status='finalizing',updated_at=? WHERE id=? AND report_materialized=0")
+    .bind(new Date().toISOString(),runId).run();
 }
 
-export async function markDeadLetter(env: Env, message: Exclude<AuditQueueMessage, {kind:"intelligence"}|{kind:"start-operation"}|{kind:"review-resource"}|{kind:"review-finalize"}|{kind:"review-dispatch"}>, detail: string): Promise<void> {
+export async function markDeadLetter(env: Env, message: Exclude<AuditQueueMessage, {kind:"prune-retention"|"flush-competitors"}|{kind:"intelligence"}|{kind:"start-operation"}|{kind:"review-resource"}|{kind:"review-finalize"}|{kind:"review-dispatch"}>, detail: string): Promise<void> {
   const now = new Date().toISOString();
   if (message.kind === "scan-query") {
-    await env.DB.prepare(
+    await finishQuery(env, message.runId, message.queryId, "failed", env.DB.prepare(
       `UPDATE run_queries SET status = 'failed', error_code = 'dead-letter',
        error_message = ?, completed_at = ?, updated_at = ?
-       WHERE run_id = ? AND query_id = ? AND status != 'complete'`,
-    ).bind(detail.slice(0, 1000), now, now, message.runId, message.queryId).run();
+       WHERE run_id = ? AND query_id = ? AND status NOT IN ('complete','failed')`,
+    ).bind(detail.slice(0, 1000), now, now, message.runId, message.queryId));
     await recordDiagnostic(env, { runId: message.runId, queryId: message.queryId, severity: "error", code: "dead-letter", detail });
     await enqueueFinalizerIfReady(env, message.runId);
     return;
@@ -362,8 +374,11 @@ export async function markDeadLetter(env: Env, message: Exclude<AuditQueueMessag
 export async function resumeFinalizers(env: Env): Promise<number> {
   const rows = await env.DB.prepare(
     `SELECT id FROM runs WHERE status IN ('running', 'incomplete') AND report_materialized = 0
-     AND query_count = completed_count + failed_count`,
+     AND query_count = (SELECT COUNT(*) FROM run_queries WHERE run_id=runs.id AND status IN ('complete','failed'))`,
   ).all<{ id: string }>();
-  for (const row of rows.results) await enqueueFinalizerIfReady(env, row.id);
+  for (const row of rows.results) {
+    await updateRunProgress(env, row.id);
+    await enqueueFinalizerIfReady(env, row.id);
+  }
   return rows.results.length;
 }

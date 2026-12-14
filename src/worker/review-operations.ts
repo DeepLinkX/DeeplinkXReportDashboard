@@ -71,7 +71,34 @@ async function seedUnfinishedQuestions(env:Env,id:string):Promise<void> {
  const count=await env.DB.prepare("SELECT COUNT(*) AS n FROM review_operation_packages WHERE operation_id=? AND disposition='pending_review'").bind(id).first<Row>();
  await event(env,id,'seed-unfinished',{packages:count?.n??0,questions:count?.n??0,pending_questions:count?.n??0});
 }
-export async function createReviewOperation(env:Env,key:string,body:Row):Promise<unknown> {
+// Internal resource work can fan out to thousands of operations. Store one
+// immutable snapshot per content hash and keep prior inline inventories readable.
+async function initialInventory(env: Env, shared: boolean): Promise<string> {
+ const identity = {id:catalog.catalog_version,product_commit:catalog.source_commit};
+ const content = JSON.stringify({...identity,capabilities:catalog.capabilities});
+ if (!shared) return content;
+ const digest = await sha256Hex(content);
+ await env.DB.prepare("INSERT OR IGNORE INTO system_state(key,value_json,updated_at) VALUES(?,?,?)")
+   .bind("review-inventory:"+digest,content,stamp()).run();
+ return JSON.stringify({...identity,inventory_ref:digest});
+}
+
+async function frozenInventory(env: Env, op: Row): Promise<Row> {
+ const stored = parse(op.inventory_json);
+ if (!Object.hasOwn(stored,"inventory_ref")) return stored;
+ const digest = stored.inventory_ref;
+ if (typeof digest!=="string" || !/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid review inventory reference.");
+ const content = await env.DB.prepare("SELECT value_json FROM system_state WHERE key=?")
+   .bind("review-inventory:"+digest).first<string>("value_json");
+ if (!content || await sha256Hex(content)!==digest) throw new Error("Frozen review inventory missing or corrupt.");
+ const inventory = parse(content);
+ if (inventory.id!==stored.id || inventory.product_commit!==op.product_commit || !Array.isArray(inventory.capabilities)) {
+  throw new Error("Review inventory does not match the operation.");
+ }
+ return inventory;
+}
+
+export async function createReviewOperation(env:Env,key:string,body:Row,sharedInventory=false):Promise<unknown> {
  if(!['cloudflare_first','cloudflare_only'].includes(body.evidence_mode??'cloudflare_first') || (body.apply_reviews!==undefined && typeof body.apply_reviews!=='boolean') || (body.expected_packages!==undefined && (!Number.isInteger(body.expected_packages)||body.expected_packages<1||body.expected_packages>100000))) throw new Error('Invalid operation options.');
  const auto=body.package_names===undefined&&!/^(?:routine-metrics|observed-update):/.test(key);
  const id='review-'+(await sha256Hex(key)).slice(0,24);
@@ -80,7 +107,7 @@ export async function createReviewOperation(env:Env,key:string,body:Row):Promise
  if(body.package_names && (!Array.isArray(body.package_names)||body.package_names.length>100000||new Set(body.package_names).size!==body.package_names.length||body.package_names.some((name:any)=>!validPackageName(name))))throw new Error('Invalid frozen package names.');
  const frozen=auto?await unfinishedNames(env):body.package_names??[];
  await env.DB.prepare('INSERT OR IGNORE INTO review_operations(id,idempotency_key,request_hash,manifest_json,product_commit,policy_version,scope,evidence_mode,apply_reviews,stop_on_quota,inventory_json,expected_packages,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-  .bind(id,key,await sha256Hex(stableJson(body)),JSON.stringify(frozen),catalog.source_commit,REVIEW_POLICY_VERSION,REVIEW_SCOPE,body.evidence_mode??'cloudflare_first',body.apply_reviews?1:0,body.stop_on_quota===false?0:1,JSON.stringify({id:catalog.catalog_version,product_commit:catalog.source_commit,capabilities:catalog.capabilities}),body.expected_packages??(auto?frozen.length:null),stamp(),stamp()).run();
+  .bind(id,key,await sha256Hex(stableJson(body)),JSON.stringify(frozen),catalog.source_commit,REVIEW_POLICY_VERSION,REVIEW_SCOPE,body.evidence_mode??'cloudflare_first',body.apply_reviews?1:0,body.stop_on_quota===false?0:1,await initialInventory(env,sharedInventory),body.expected_packages??(auto?frozen.length:null),stamp(),stamp()).run();
  return receipt(env,id,'create',body,async()=>{await seedExistingMembership(env,id);if(auto)await seedUnfinishedQuestions(env,id);return reviewOperationStatus(env,id);});
 }
 async function seedExistingMembership(env:Env,id:string):Promise<void> {
@@ -134,8 +161,8 @@ export async function bootstrapReviewOperation(env:Env,id:string,body:{packages:
  if(frozenNames.size && body.packages?.some(p=>!frozenNames.has(p.package_name)))throw new Error('Package outside frozen inventory.');
  if(!Array.isArray(body.packages)||!body.packages.length||body.packages.length>10||new Set(body.packages.map(p=>p.package_name)).size!==body.packages.length) throw new Error('Bootstrap accepts 1–10 unique packages.');
  if(body.inventory) {
-  if(body.inventory.product_commit!==op.product_commit || !Array.isArray(body.inventory.verified_shared_apis)) throw new Error('Invalid committed product inventory.');
-  await env.DB.prepare('UPDATE review_operations SET inventory_json=? WHERE id=?').bind(JSON.stringify({...parse(op.inventory_json),...body.inventory}),id).run();
+  if(Object.hasOwn(body.inventory,'inventory_ref') || body.inventory.product_commit!==op.product_commit || !Array.isArray(body.inventory.verified_shared_apis)) throw new Error('Invalid committed product inventory.');
+  await env.DB.prepare('UPDATE review_operations SET inventory_json=? WHERE id=?').bind(JSON.stringify({...await frozenInventory(env,op),...body.inventory}),id).run();
  }
  const results=[];
  for(const record of body.packages) {
@@ -197,6 +224,8 @@ export async function bootstrapReviewOperation(env:Env,id:string,body:{packages:
 export async function claimReviewPacket(env:Env,id:string,key:string,body:Row):Promise<unknown> {
  const op=await mutable(env,id);
  const reviewer=body.reviewer;if(typeof reviewer!=='string'||!reviewer.trim()||reviewer.length>120) throw new Error('Reviewer identity required.');
+ const inventory = body.include_inventory ? compactInventory(await frozenInventory(env,op))
+   : {id:parse(op.inventory_json).id,product_commit:op.product_commit};
  const lease=`${reviewer}:${key}`;
  const claimed=await env.DB.prepare('SELECT DISTINCT package_name FROM review_operation_questions WHERE operation_id=? AND lease_key=? AND status=\'claimed\' ORDER BY package_name LIMIT 5').bind(id,lease).all<Row>();
  const available=claimed.results.length?claimed:await env.DB.prepare("SELECT DISTINCT q.package_name FROM review_operation_questions q JOIN review_operation_packages p ON p.operation_id=q.operation_id AND p.package_name=q.package_name WHERE q.operation_id=? AND (q.status='pending' OR (q.status='claimed' AND q.lease_until<?)) AND (p.lease_key IS NULL OR p.lease_until<? OR p.lease_key=?) ORDER BY q.package_name LIMIT 5").bind(id,stamp(),stamp(),lease).all<Row>();
@@ -225,7 +254,7 @@ export async function claimReviewPacket(env:Env,id:string,key:string,body:Row):P
   packets.push({package_name:name,questions:qs.results.map(q=>({...q,frozen_hash:row?.evidence_hash??null})),evidence_hash:row?.evidence_hash??null,metadata:parse(row?.metadata_json),documentation_version:row?.documentation_version,documentation_excerpt:legacy?changedExcerpt(legacy.body,documentation):excerpt,baseline_version:legacy?.version??parse(policy?.metadata_json).version,documentation_length:documentation.length,previous_decision:policy?parse(policy.decision_json):parse(p?.previous_json),provenance:parse(p?.provenance_json),sources:parse(row?.evidence_sources_json,[])});
  }
  await event(env,id,`packet:${key}`,{packets:1,packet_characters:JSON.stringify(packets).length});
- return {operation_id:id,lease_key:lease,product_commit:op.product_commit,inventory:body.include_inventory?compactInventory(parse(op.inventory_json)):{id:parse(op.inventory_json).id,product_commit:op.product_commit},packets};
+ return {operation_id:id,lease_key:lease,product_commit:op.product_commit,inventory,packets};
 }
 function compactInventory(inventory:Row) {return {...inventory,capabilities:(inventory.capabilities??[]).map((c:Row)=>({provider:c.provider,action:c.action,api:c.api,platforms:c.platforms})),verified_shared_apis:inventory.verified_shared_apis??[]};}
 function changedExcerpt(before:string,after:string):Row {
@@ -274,7 +303,7 @@ export async function scheduleReviewResource(env:Env,id:string,name:string,kind:
  const version=kind==='metrics'?'':String(parse(row?.metadata_json).version??'');
  const old=await env.DB.prepare('SELECT status,queued FROM review_operation_resources WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(id,name,kind,version).first<Row>();
  if(old) {await event(env,id,`resource:${name}:${kind}:${version}`,{resources:1,pending_resources:old.queued?1:0,[`resources_${old.queued?'pending':old.status}`]:1});if(!terminalResources.includes(old.status))await kickReviewResources(env,id);return;}
- const reuseMetric=kind==='metrics' && row?.metrics_captured_at && (String(op.idempotency_key).startsWith('routine-metrics:') ? Date.now()-Date.parse(row.metrics_captured_at)<30*86400000 : true);
+ const reuseMetric=kind==='metrics' && row?.metrics_captured_at && (/^(routine-metrics|resource-repair):/.test(String(op.idempotency_key)) ? Date.now()-Date.parse(row.metrics_captured_at)<30*86400000 : true);
  const status=reuseMetric?'reused':op.evidence_mode==='cloudflare_only'?'unavailable':'pending';
  const url=kind==='metrics'?`https://pub.dev/api/packages/${name}/score`:kind==='metadata'?`https://pub.dev/api/packages/${name}`:kind==='changelog'?`https://pub.dev/packages/${name}/versions/${encodeURIComponent(version)}/changelog`:`https://pub.dev/packages/${name}/versions/${encodeURIComponent(version)}`;
  await env.DB.prepare('INSERT OR IGNORE INTO review_operation_resources(operation_id,package_name,kind,version,status,source_url,error,queued) VALUES(?,?,?,?,?,?,?,?)').bind(id,name,kind,version,status,url,status==='unavailable'?'Cloudflare-only mode':reason,status==='pending'?1:0).run();
@@ -288,45 +317,83 @@ export async function kickReviewResources(env:Env,id:string,force=false):Promise
  if(changed.meta.changes) {
   try {await env.SCAN_QUEUE.send({kind:'review-dispatch',operationId:id,stopOnQuota:Boolean(op.stop_on_quota)});}
   catch(error){await env.DB.prepare("UPDATE review_operations SET resource_dispatch='idle' WHERE id=?").bind(id).run();throw error;}
+  if(force)await env.DB.prepare("UPDATE review_operations SET updated_at=? WHERE id=?").bind(stamp(),id).run();
  }
 }
-export async function processReviewDispatch(env:Env,id:string):Promise<void> {
- const op=await operation(env,id);if(finalStates.includes(op.status))return;
+export async function processReviewDispatch(env:Env,id:string):Promise<boolean> {
+ const op=await operation(env,id);if(finalStates.includes(op.status))return false;
  const resource=await env.DB.prepare("SELECT package_name,kind,version FROM review_operation_resources WHERE operation_id=? AND status IN ('captured','pending') ORDER BY status,retry_at,package_name LIMIT 1").bind(id).first<Row>();
  if(resource) {
-  await processReviewResource(env,id,resource.package_name,resource.kind,resource.version);
+  const changed=await processReviewResource(env,id,resource.package_name,resource.kind,resource.version);
   await env.SCAN_QUEUE.send({kind:'review-dispatch',operationId:id,stopOnQuota:Boolean(op.stop_on_quota)});
+  return changed;
  } else {
   // CAS prevents losing newly admitted work between selection and idle transition.
   const idle=await env.DB.prepare("UPDATE review_operations SET resource_dispatch='idle' WHERE id=? AND NOT EXISTS(SELECT 1 FROM review_operation_resources WHERE operation_id=? AND status IN ('pending','captured'))").bind(id,id).run();
   if(!idle.meta.changes)await env.SCAN_QUEUE.send({kind:'review-dispatch',operationId:id,stopOnQuota:Boolean(op.stop_on_quota)});
  }
+ return false;
 }
-export async function processReviewResource(env:Env,id:string,name:string,kind:string,version:string):Promise<void> {
+
+// Construct a real Worker Request before admitting an attempt. Invalid options
+// must never drain the per-resource retry budget.
+export function reviewRequest(url: string, kind: string): Request {
+ const target = new URL(url);
+ if (target.origin !== "https://pub.dev" || target.username || target.password) throw new Error("Invalid resource origin");
+ return new Request(target, {
+  headers: { accept: kind === "metrics" || kind === "metadata" ? "application/json" : "text/html", "user-agent": "deeplinkx-visibility/3.0" },
+  redirect: "manual", signal: AbortSignal.timeout(25_000),
+ });
+}
+
+export async function processReviewResource(env:Env,id:string,name:string,kind:string,version:string):Promise<boolean> {
  const op=await operation(env,id);
  const resource=await env.DB.prepare('SELECT * FROM review_operation_resources WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(id,name,kind,version).first<Row>();
- if(!resource)return;
- if(terminalResources.includes(resource.status)){if(resource.queued)await event(env,id,`resource-done:${name}:${kind}:${version}`,{pending_resources:-1,[`resources_${resource.status}`]:1});return;}
+ if(!resource || finalStates.includes(op.status))return false;
+ if(terminalResources.includes(resource.status)){if(resource.queued)await event(env,id,`resource-done:${name}:${kind}:${version}`,{pending_resources:-1,[`resources_${resource.status}`]:1});return false;}
  const finish=async(status:string,error:string|null=null)=>{
-  await env.DB.prepare('UPDATE review_operation_resources SET status=?,error=?,retry_at=NULL WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(status,error,id,name,kind,version).run();
-  await event(env,id,`resource-done:${name}:${kind}:${version}`,{pending_resources:-1,[`resources_${status}`]:1});
+  await event(env,id,`resource-done:${name}:${kind}:${version}`,{pending_resources:-1,[`resources_${status}`]:1},[
+   env.DB.prepare('UPDATE review_operation_resources SET status=?,error=?,retry_at=NULL WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(status,error,id,name,kind,version),
+  ]);
  };
  const member=await env.DB.prepare('SELECT disposition,relationship FROM review_operation_packages WHERE operation_id=? AND package_name=?').bind(id,name).first<Row>();
- if(member?.disposition==='excluded_noise'||(await policyFor(env,name))?.state==='confirmed_noise') {await finish('skipped_noise');return;}
- if(kind==='metrics'&&!['direct','adjacent'].includes(member?.relationship)) {await finish('unavailable','No longer a relevant metrics candidate.');return;}
- if(op.evidence_mode==='cloudflare_only') {await finish('unavailable','Cloudflare-only mode');return;}
+ if(member?.disposition==='excluded_noise'||(await policyFor(env,name))?.state==='confirmed_noise') {await finish('skipped_noise');return false;}
+ if(kind==='metrics'&&!['direct','adjacent'].includes(member?.relationship)) {await finish('unavailable','No longer a relevant metrics candidate.');return false;}
+ if(op.evidence_mode==='cloudflare_only') {await finish('unavailable','Cloudflare-only mode');return false;}
  // Successful bodies survive crashes before parsing or completing their job.
  let body=resource.body;
- if(!body) {
+ if(resource.status!=='captured' && !body) {
+  const retryMs=Date.parse(resource.retry_at)-Date.now();
+  if(retryMs>0)throw new PubdevDeferredError(Math.min(43200,Math.ceil(retryMs/1000)));
   const notes=parse(op.notes_json);
-  if(notes.upstream_denied_at && Date.now()-Date.parse(notes.upstream_denied_at)>=72*3600000) {await finish('unavailable','Persistent upstream denial exceeded 72 hours.');return;}
+  if(notes.upstream_denied_at && Date.now()-Date.parse(notes.upstream_denied_at)>=72*3600000) {await finish('unavailable','Persistent upstream denial exceeded 72 hours.');return false;}
+  if(resource.attempts>=3){await finish('unavailable',resource.error?.startsWith('Retry:') ? resource.error : 'Three transient resource attempts exhausted.');return false;}
+  let request: Request;
+  try { request=reviewRequest(resource.source_url,kind); }
+  catch { await finish('unavailable','Invalid upstream request configuration.'); return false; }
   await beforePubdevRequest(env);
-  if(resource.attempts>=3){await finish('unavailable','Three transient resource attempts exhausted.');return;}
-  await env.DB.prepare('UPDATE review_operation_resources SET attempts=attempts+1 WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(id,name,kind,version).run();
-  await event(env,id,`request:${name}:${kind}:${version}:${resource.attempts}`,{upstream_requests:1});
+  const attempt = resource.attempts + 1;
+  const transient = async (reason: string): Promise<false> => {
+   const cause = 'Retry: ' + reason;
+   if (attempt >= 3) {
+    await finish('unavailable', cause);
+    return false;
+   }
+   await env.DB.prepare("UPDATE review_operation_resources SET error=?,retry_at=? WHERE operation_id=? AND package_name=? AND kind=? AND version=?")
+    .bind(cause,new Date(Date.now()+60000).toISOString(),id,name,kind,version).run();
+   throw new PubdevDeferredError(60);
+  };
+  await event(env,id,'request:'+crypto.randomUUID(),{upstream_requests:1},[
+   env.DB.prepare('UPDATE review_operation_resources SET attempts=attempts+1 WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(id,name,kind,version),
+  ]);
   let response:Response;
-  try {response=await fetch(resource.source_url,{headers:{accept:kind==='metrics'||kind==='metadata'?'application/json':'text/html','user-agent':'deeplinkx-visibility/3.0'},redirect:'error',signal:AbortSignal.timeout(25000)});}
-  catch {throw new PubdevDeferredError(60);}
+  try {response=await fetch(request);}
+  catch {return transient(request.signal.aborted ? 'request timeout' : 'network failure');}
+  if(response.status>=300 && response.status<400) {
+   await response.body?.cancel();
+   await finish('unavailable','Unexpected upstream redirect HTTP '+response.status);
+   return false;
+  }
   if(response.status===403){
    await response.body?.cancel();await recordPubdevThrottle(env,43200,response);
    await env.DB.prepare("UPDATE review_operations SET notes_json=json_set(notes_json,'$.upstream_denied_at',COALESCE(json_extract(notes_json,'$.upstream_denied_at'),?)),retry_at=? WHERE id=?").bind(stamp(),new Date(Date.now()+43200000).toISOString(),id).run();
@@ -334,13 +401,13 @@ export async function processReviewResource(env:Env,id:string,name:string,kind:s
    await env.DB.prepare('UPDATE review_operation_resources SET attempts=attempts-1,retry_at=? WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(new Date(Date.now()+43200000).toISOString(),id,name,kind,version).run();
    throw new PubdevDeferredError(43200);
   }
-  if(response.status===429||response.status>=500){await response.body?.cancel();await recordPubdevThrottle(env,60,response);throw new PubdevDeferredError(60);}
-  if(!response.ok){await response.body?.cancel();await finish('unavailable',`Upstream HTTP ${response.status}`);return;}
+  if(response.status===429||response.status>=500){await response.body?.cancel();await recordPubdevThrottle(env,60,response);return transient("HTTP "+response.status);}
+  if(!response.ok){await response.body?.cancel();await finish('unavailable',`Upstream HTTP ${response.status}`);return false;}
   const reader=response.body?.getReader();const decoder=new TextDecoder();let bytes=0;body='';
-  if(reader) for(;;){const part=await reader.read();if(part.done)break;bytes+=part.value.byteLength;if(bytes>2000000){await reader.cancel();await finish('unavailable','Response exceeds bounded resource size.');return;}body+=decoder.decode(part.value,{stream:true});}
+  if(reader) for(;;){let part;try {part=await reader.read();} catch {return transient(request.signal.aborted?'body timeout':'body read failure');}if(part.done)break;bytes+=part.value.byteLength;if(bytes>2000000){await reader.cancel();await finish('unavailable','Response exceeds bounded resource size.');return false;}body+=decoder.decode(part.value,{stream:true});}
   body+=decoder.decode();
-  await env.DB.prepare('UPDATE review_operation_resources SET body=?,content_hash=?,observed_at=?,status=\'captured\' WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(body,await sha256Hex(body),stamp(),id,name,kind,version).run();
   resource.observed_at=stamp();
+  await env.DB.prepare('UPDATE review_operation_resources SET body=?,content_hash=?,observed_at=?,status=\'captured\' WHERE operation_id=? AND package_name=? AND kind=? AND version=?').bind(body,await sha256Hex(body),resource.observed_at,id,name,kind,version).run();
   await env.DB.prepare("UPDATE review_operations SET notes_json=json_remove(notes_json,'$.upstream_denied_at'),retry_at=NULL WHERE id=?").bind(id).run();
  }
  try {
@@ -370,15 +437,18 @@ export async function processReviewResource(env:Env,id:string,name:string,kind:s
    if(synced.results[0].status==='conflict')throw new Error(synced.results[0].reason);
   } else if(kind==='changelog') {
    const text=readmeText(body.replaceAll('detail-tab-changelog','detail-tab-readme'),150000);
-   if(!text.trim()) {await finish('unavailable','Changelog unavailable; prior baseline retained.');return;}
+   if(!text.trim()) {await finish('unavailable','Changelog unavailable; prior baseline retained.');return false;}
    await question(env,id,name,`changelog:${version}`,'changelog_delta','Inspect only relevant additions since the recorded reviewed baseline.',null);
   }
   await finish('complete');
- } catch(error) {if(isD1DailyQuotaError(error)||error instanceof PriorityConflictError)throw error;await finish('unavailable',error instanceof Error?error.message:'Invalid resource');}
+  return kind!=='changelog';
+ } catch(error) {if(isD1DailyQuotaError(error)||error instanceof PriorityConflictError)throw error;if(error instanceof Error && /D1_|D1_ERROR|database is locked/i.test(error.message))throw error;
+  await finish('unavailable','Invalid or conflicting '+kind+' evidence.');return false;}
 }
 export async function submitReviewResults(env:Env,id:string,body:Row):Promise<unknown> {
  const op=await mutable(env,id);
  if(!Array.isArray(body.results)||!body.results.length||body.results.length>5)throw new Error('Submit results for 1–5 packages.');
+ const inventory = body.results.some((result:Row)=>result.envelope) ? await frozenInventory(env,op) : {};
  const results=[];
  for(const result of body.results) {
   const name=result.package_name;if(!validPackageName(name??''))throw new Error('Invalid package.');
@@ -397,7 +467,7 @@ export async function submitReviewResults(env:Env,id:string,body:Row):Promise<un
    if(result.envelope.package_name!==name||result.envelope.evidence_hash!==row?.evidence_hash||result.envelope.product_commit!==op.product_commit) throw new Error('Answer envelope is stale or unbound.');
    const decision=result.envelope.decision as PackageAnalysis;
    relation=decision.relationship;
-   const inventory=parse(op.inventory_json);const apis=new Set([...(inventory.capabilities??[]),...(inventory.verified_shared_apis??[])].map((c:Row)=>c.api));
+   const apis=new Set([...(inventory.capabilities??[]),...(inventory.verified_shared_apis??[])].map((c:Row)=>c.api));
    if((decision.capabilities??[]).some(c=>c.deeplinkx_apis.some(api=>!apis.has(api))))throw new Error('Unverified DeeplinkX API in mapping.');
    if(relation==='direct' && !(decision.capabilities??[]).some(c=>c.deeplinkx_apis.length && c.evidence.trim()))throw new Error('Direct requires a package-owned action and verified execution path.');
    if(op.apply_reviews && relation!=='unknown' && decision.review_status!=='needs_review' && decision.migration_status!=='needs_review') {
@@ -586,7 +656,7 @@ export async function scheduleRoutineMetrics(env:Env,key:string,name:string):Pro
  const row=await env.DB.prepare('SELECT relationship,metrics_captured_at FROM competitor_registry WHERE package_name=?').bind(name).first<Row>();
  if(!row||!['direct','adjacent'].includes(row.relationship))return;
  if(row.metrics_captured_at && Date.now()-Date.parse(row.metrics_captured_at)<30*86400000)return;
- const created=await createReviewOperation(env,`routine-metrics:${key}`,{stop_on_quota:false}) as Row;
+ const created=await createReviewOperation(env,`routine-metrics:${key}`,{stop_on_quota:false},true) as Row;
  const op=await operation(env,created.id);if(finalStates.includes(op.status))return;
  await env.DB.prepare("INSERT OR IGNORE INTO review_operation_packages(operation_id,package_name,disposition,relationship,provenance_json,bootstrap_complete,updated_at) VALUES(?,?,'reuse',?,'{}',1,?)").bind(op.id,name,row.relationship,stamp()).run();
  await event(env,op.id,`member:${name}`,{packages:1});
@@ -595,8 +665,23 @@ export async function scheduleRoutineMetrics(env:Env,key:string,name:string):Pro
 }
 export async function recordObservedUpdate(env:Env,name:string,baseline:string,version:string):Promise<void> {
  if(!baseline||baseline===version||(await policyFor(env,name))?.state==='confirmed_noise')return;
- const result=await createReviewOperation(env,`observed-update:${name}:${baseline}:${version}`,{stop_on_quota:false}) as Row;
+ const result=await createReviewOperation(env,`observed-update:${name}:${baseline}:${version}`,{stop_on_quota:false},true) as Row;
  if(finalStates.includes((await operation(env,result.id)).status))return;
  await bootstrapReviewOperation(env,result.id,{packages:[{package_name:name}]});
  await scheduleReviewResource(env,result.id,name,'changelog',`Need relevant additions since reviewed version ${baseline}; observed version ${version}.`);
+}
+
+/** A separate operation preserves the original outcome across retry and deduplicates across source operations. */
+export async function recoverReviewResource(env:Env, target:{package_name:string;kind:string;version:string;relationship:string}) {
+ const {package_name:name,kind,version,relationship}=target;
+ const key="resource-repair:"+await sha256Hex(stableJson([name,kind,version]));
+ const created=await createReviewOperation(env,key,{package_names:[name],stop_on_quota:true},true) as Row;
+ await env.DB.prepare("INSERT OR IGNORE INTO review_operation_packages(operation_id,package_name,disposition,relationship,bootstrap_complete,updated_at) VALUES(?,?,'reuse',?,1,?)")
+   .bind(created.id,name,relationship,stamp()).run();
+ // Membership seeded from an existing policy is already counted by seedExistingMembership.
+ const seeded=await env.DB.prepare("SELECT import_status FROM review_operation_packages WHERE operation_id=? AND package_name=?")
+   .bind(created.id,name).first<string>("import_status");
+ if(seeded!=='reused')await event(env,created.id,'member:'+name,{packages:1});
+ await scheduleReviewResource(env,created.id,name,kind,"Explicit recovery of unavailable evidence");
+ return created.id as string;
 }

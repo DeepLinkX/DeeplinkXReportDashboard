@@ -26,26 +26,32 @@
     "test:worker": "vitest run --config vitest.worker.config.ts",
     "catalog": "tsx scripts/generate-catalog.ts",
     "migrate:legacy": "tsx scripts/migrate-legacy.ts",
-    "deploy": "npm run build:dashboard && wrangler deploy",
+    "deploy": "npm run build:dashboard && node scripts/deploy.mjs",
     "db:migrate:local": "wrangler d1 migrations apply deeplinkx-visibility-v2 --local",
-    "db:migrate:remote": "wrangler d1 migrations apply deeplinkx-visibility-v2 --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply deeplinkx-visibility-v2 --remote",
+    "workflows": "tsx scripts/workflows.ts",
+    "test:python": "python3 -B -m unittest discover -s scripts -p 'test_*.py'",
+    "posttypes": "node scripts/normalize-types.mjs"
   },
   "dependencies": {
-    "@vitejs/plugin-react": "latest",
-    "vite": "latest",
-    "react": "latest",
-    "react-dom": "latest",
-    "react-router-dom": "latest"
+    "@vitejs/plugin-react": "6.1.0",
+    "vite": "8.2.2",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "react-router-dom": "7.18.2"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "latest",
-    "@cloudflare/workers-types": "latest",
-    "@types/node": "latest",
-    "@types/react": "latest",
-    "@types/react-dom": "latest",
-    "tsx": "latest",
-    "typescript": "latest",
-    "vitest": "latest",
-    "wrangler": "latest"
+    "@cloudflare/vitest-pool-workers": "0.22.0",
+    "@cloudflare/workers-types": "5.20260827.1",
+    "@types/node": "26.4.0",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.5",
+    "tsx": "4.23.12",
+    "typescript": "7.0.2",
+    "vitest": "4.1.11",
+    "wrangler": "4.127.0"
+  },
+  "overrides": {
+    "workerd": "1.20260827.1"
   }
 }

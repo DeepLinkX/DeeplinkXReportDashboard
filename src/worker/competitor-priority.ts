@@ -1,11 +1,12 @@
 import { calculateReviewPriority, priorityBatchRequest, type PriorityBatchResponse, type ReviewPriority } from "../shared/competitor-priority.js";
 
 interface PriorityRow {
+  review_priority_score: number | null;
   package_name: string; downloads_30d: number | null; likes: number | null; published_at: string | null;
   metadata_json: string | null; score_json: string | null; metadata_captured_at: string | null; metrics_captured_at: string | null;
   review_priority_json: string | null;
 }
-const columns = "package_name,downloads_30d,likes,published_at,metadata_json,score_json,metadata_captured_at,metrics_captured_at,review_priority_json";
+const columns = "review_priority_score,package_name,downloads_30d,likes,published_at,metadata_json,score_json,metadata_captured_at,metrics_captured_at,review_priority_json";
 const parse = <T>(value: string | null): Partial<T> => {
   try {
     const result: unknown = value ? JSON.parse(value) : null;
@@ -28,11 +29,14 @@ function calculate(row: PriorityRow, as_of: string): ReviewPriority {
 
 /** CAS binds the persisted calculation to the exact inputs read by this batch. */
 function statement(env: Env, row: PriorityRow, result: ReviewPriority): D1PreparedStatement {
-  return env.DB.prepare(`UPDATE competitor_registry SET review_priority_score=?,review_priority_json=?
+  // Age-capped scores still need a fresh as_of, but rewriting the indexed
+  // numeric column on every pass incurs an unnecessary index write.
+  const scoreChanged = row.review_priority_score !== result.score;
+  return env.DB.prepare(`UPDATE competitor_registry SET ${scoreChanged ? "review_priority_score=?," : ""}review_priority_json=?
     WHERE package_name=? AND downloads_30d IS ? AND likes IS ? AND published_at IS ? AND
     metadata_json IS ? AND score_json IS ? AND metadata_captured_at IS ? AND metrics_captured_at IS ?
     AND COALESCE(json_extract(review_priority_json,'$.as_of'),'')<=?`)
-    .bind(result.score, JSON.stringify(result), row.package_name, row.downloads_30d, row.likes, row.published_at,
+    .bind(...(scoreChanged ? [result.score] : []), JSON.stringify(result), row.package_name, row.downloads_30d, row.likes, row.published_at,
       row.metadata_json, row.score_json, row.metadata_captured_at, row.metrics_captured_at, result.as_of);
 }
 

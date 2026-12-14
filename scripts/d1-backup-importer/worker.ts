@@ -5,7 +5,10 @@ interface ImportEnv {
   IMPORT_TOKEN: string;
 }
 
-const TABLES = new Set([
+export const TABLES = new Set([
+  "competitor_review_policies", "review_operations", "review_operation_packages",
+  "review_operation_questions", "review_operation_resources", "review_operation_receipts",
+  "review_operation_events", "review_operation_artifacts",
   "catalogs", "competitor_backfills", "competitor_classifications", "competitor_discoveries",
   "competitor_metric_observations", "competitor_registry", "competitor_reviews", "competitors",
   "diagnostic_events", "intelligence_jobs", "legacy_documents", "migration_records",

@@ -1,5 +1,5 @@
 import type { RunQueryRecord, SearchPayload } from "../shared/types.js";
-import { enqueueFinalizerIfReady } from "./run-service.js";
+import { enqueueFinalizerIfReady, finishQuery } from "./run-service.js";
 import { recordDiagnostic, storeRawBody } from "./retention.js";
 import { beforePubdevRequest, recordPubdevThrottle } from "./pubdev.js";
 
@@ -41,7 +41,7 @@ async function checkpoint(
   await env.DB.prepare(
     `UPDATE run_queries SET packages_json = ?, next_page = ?, pages_scanned = ?,
       actual_depth = ?, exhausted = ?, status = ?, updated_at = ?
-     WHERE run_id = ? AND query_id = ?`,
+     WHERE run_id = ? AND query_id = ? AND status NOT IN ('complete','failed')`,
   ).bind(
     JSON.stringify(packages),
     input.nextPage,
@@ -68,6 +68,7 @@ async function fetchSearchPage(
   let response: Response;
   try {
     response = await fetch(url, {
+      signal: AbortSignal.timeout(25_000),
       headers: { accept: "application/json", "user-agent": "deeplinkx-visibility/1.0" },
     });
   } catch (error) {
@@ -79,7 +80,10 @@ async function fetchSearchPage(
   }
   const length = Number(response.headers.get("content-length") ?? 0);
   if (length > 512_000) throw new Error(`Search page ${page} exceeded the 512 KB limit.`);
-  const body = await response.text();
+  let body: string;
+  try { body = await response.text(); }
+  catch { throw new RetryableScanError("Interrupted search response.",retryDelay(response,attempts),"body-read-error"); }
+  if (new TextEncoder().encode(body).length > 512_000) throw new Error(`Search page ${page} exceeded the 512 KB limit.`);
   await storeRawBody(env, {
     runId: row.run_id,
     queryId: row.query_id,
@@ -89,7 +93,7 @@ async function fetchSearchPage(
     body,
   });
   if (response.status === 429 || response.status >= 500) {
-    if (response.status === 429) await recordPubdevThrottle(env,retryDelay(response,attempts),response);
+    if (response.status === 429 || response.headers.has("retry-after")) await recordPubdevThrottle(env,retryDelay(response,attempts),response);
     throw new RetryableScanError(
       `pub.dev returned HTTP ${response.status} for page ${page}.`,
       retryDelay(response, attempts),
@@ -103,12 +107,11 @@ async function fetchSearchPage(
   } catch {
     throw new RetryableScanError(`pub.dev returned invalid JSON for page ${page}.`, retryDelay(response, attempts), "invalid-json");
   }
-  if (!Array.isArray(payload.packages)) {
-    throw new RetryableScanError(`pub.dev search payload has no packages array for page ${page}.`, retryDelay(response, attempts), "invalid-payload");
+  if (!Array.isArray(payload?.packages) || payload.packages.length > PAGE_SIZE ||
+      payload.packages.some(item => typeof item?.package !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(item.package))) {
+    throw new RetryableScanError(`pub.dev returned invalid package entries for page ${page}.`, retryDelay(response, attempts), "invalid-payload");
   }
-  return payload.packages
-    .map((item) => typeof item?.package === "string" ? item.package.trim() : "")
-    .filter(Boolean);
+  return payload.packages.map(item => item.package);
 }
 
 export async function scanQuery(env: Env, runId: string, queryId: string, attempts: number): Promise<void> {
@@ -116,8 +119,7 @@ export async function scanQuery(env: Env, runId: string, queryId: string, attemp
     "SELECT * FROM run_queries WHERE run_id = ? AND query_id = ?",
   ).bind(runId, queryId).first<RunQueryRecord>();
   if (!row) throw new Error(`Unknown queued query ${runId}/${queryId}.`);
-  if (row.status === "complete") return;
-  if (row.status === "failed") throw new Error(`Query ${queryId} is already marked failed.`);
+  if (row.status === "complete" || row.status === "failed") { await enqueueFinalizerIfReady(env,runId); return; }
 
   const packages = JSON.parse(row.packages_json) as string[];
   const maximumPages = Math.max(1, Math.ceil(row.requested_depth / PAGE_SIZE));
@@ -126,17 +128,19 @@ export async function scanQuery(env: Env, runId: string, queryId: string, attemp
   let exhausted = Boolean(row.exhausted);
   await env.DB.prepare(
     `UPDATE run_queries SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
-     WHERE run_id = ? AND query_id = ?`,
+     WHERE run_id = ? AND query_id = ? AND status NOT IN ('complete','failed')`,
   ).bind(new Date().toISOString(), new Date().toISOString(), runId, queryId).run();
 
   while (!exhausted && page <= maximumPages) {
     const pagePackages = await fetchSearchPage(env, row, page, attempts);
-    const before = packages.length;
+    if (new Set(pagePackages).size !== pagePackages.length || pagePackages.some(name => packages.includes(name))) {
+      throw new RetryableScanError("Duplicate package in search results.", retryDelay(null,attempts), "invalid-payload");
+    }
     for (const packageName of pagePackages) {
       if (!packages.includes(packageName) && packages.length < row.requested_depth) packages.push(packageName);
     }
     pagesScanned += 1;
-    exhausted = pagePackages.length < PAGE_SIZE || packages.length === before;
+    exhausted = pagePackages.length < PAGE_SIZE;
     page += 1;
     await checkpoint(env, row, packages, { nextPage: page, pagesScanned, exhausted });
   }
@@ -148,14 +152,15 @@ export async function scanQuery(env: Env, runId: string, queryId: string, attemp
     `INSERT INTO search_positions (run_id, query_id, package_name, position, page)
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(run_id, query_id, package_name) DO UPDATE SET
-       position = excluded.position, page = excluded.page`,
+       position = excluded.position, page = excluded.page
+       WHERE position != excluded.position OR page != excluded.page`,
   ).bind(runId, queryId, packageName, index + 1, Math.floor(index / PAGE_SIZE) + 1));
   for (const group of groups(positionStatements, POSITION_BATCH)) await env.DB.batch(group);
-  await env.DB.prepare(
+  await finishQuery(env, runId, queryId, "complete", env.DB.prepare(
     `UPDATE run_queries SET rank = ?, actual_depth = ?, exhausted = ?, status = 'complete',
       completed_at = ?, updated_at = ?, error_code = NULL, error_message = NULL
-     WHERE run_id = ? AND query_id = ?`,
-  ).bind(rank, packages.length, exhausted ? 1 : 0, now, now, runId, queryId).run();
+     WHERE run_id = ? AND query_id = ? AND status NOT IN ('complete','failed')`,
+  ).bind(rank, packages.length, exhausted ? 1 : 0, now, now, runId, queryId));
   await enqueueFinalizerIfReady(env, runId);
 }
 

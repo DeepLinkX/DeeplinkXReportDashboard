@@ -1,6 +1,8 @@
+import { MarketingActivity } from "./MarketingActivity.js";
 import { OperationStatus } from "./OperationStatus.js";
 import { CompetitorDirectory } from "./CompetitorDirectory.js";
-import { useEffect, useMemo, useState } from "react";
+import { HistoryCoverage } from "./HistoryCoverage.js";
+import { useEffect, useMemo, useState, useRef } from "react";
 import { Link, NavLink, Route, Routes, useParams, useSearchParams } from "react-router-dom";
 import type { MovementOutcome, QueryMovement } from "../shared/movement.js";
 import logoUrl from "./assets/deeplink_x_logo.jpg";
@@ -13,7 +15,7 @@ import {
   type CompetitorClassificationSummary,
   type CompetitorResponse,
   type HistoryEventsPage,
-  type HistorySummary,
+  type MarketingHistoryResponse,
   type PackageSnapshot,
   type QueryResult,
   type Run,
@@ -80,9 +82,12 @@ function Overview() {
   return <Status loading={summary.loading} error={summary.error}>{summary.data ? <>
     {(summary.data.catalog_sync?.status === "stale" || summary.data.storage.warning) && <div className="warning-banner" role="status"><strong>Freshness warning</strong><span>{summary.data.catalog_sync?.warning ?? summary.data.storage.warning}</span></div>}
     <section className="hero"><div><p className="eyebrow"><span /> Permanent release intelligence</p><h1>Developer search visibility, without the guesswork.</h1><p className="lede">Where DeeplinkX appears for compact pub.dev searches—provider by provider, release by release, with every visible report retained.</p></div><aside className="freshness" aria-label="Latest scan status"><span>Latest report</span><strong>{formatDate((summary.data.latest.pulse ?? summary.data.latest.full)?.report_date)}</strong><p><i />{summary.data.active_run ? `${summary.data.active_run.profile} · ${summary.data.active_run.status}` : summary.data.latest.pulse ? `Pulse · Top ${summary.data.latest.pulse.effective_depth}` : "Awaiting first scan"}</p></aside></section>
-    <section className="signal-grid" aria-label="Package signals"><article><span>Published</span><strong>{summary.data.package_snapshot?.published_version ?? "—"}</strong><small>Local {summary.data.package_snapshot?.repository_version ?? "—"}</small></article><article><span>Pub points</span><strong>{number(summary.data.package_snapshot?.points)}</strong><small>of {number(summary.data.package_snapshot?.max_points)}</small></article><article><span>Likes</span><strong>{number(summary.data.package_snapshot?.likes)}</strong><small>Weekly snapshot</small></article><article><span>Rolling 30-day downloads</span><strong>{number(summary.data.package_snapshot?.downloads_30d)}</strong><small>Published metric</small></article></section>
+    {summary.data.package_snapshot?.published_version && summary.data.package_snapshot.repository_version &&
+      summary.data.package_snapshot.published_version !== summary.data.package_snapshot.repository_version &&
+      <div className="warning-banner" role="status"><strong>Product evidence</strong><span>The latest scan used catalog version {summary.data.package_snapshot.repository_version}. The published package was {summary.data.package_snapshot.published_version} at capture.</span></div>}
+    <section className="signal-grid" aria-label="Package signals"><article><span>Published</span><strong>{summary.data.package_snapshot?.published_version ?? "—"}</strong><small>Catalog at scan {summary.data.package_snapshot?.repository_version ?? "—"}</small></article><article><span>Pub points</span><strong>{number(summary.data.package_snapshot?.points)}</strong><small>of {number(summary.data.package_snapshot?.max_points)}</small></article><article><span>Likes</span><strong>{number(summary.data.package_snapshot?.likes)}</strong><small>Weekly snapshot</small></article><article><span>Rolling 30-day downloads</span><strong>{number(summary.data.package_snapshot?.downloads_30d)}</strong><small>Published metric</small></article></section>
     <section className="dashboard-grid"><article className="panel coverage-panel"><div className="panel-heading"><div><p className="kicker">Compact core</p><h2>Pulse coverage</h2></div><span>{summary.data.latest.pulse?.query_count ?? 0} selected queries</span></div>{summary.data.latest.pulse ? <Coverage run={summary.data.latest.pulse} /> : <Empty title="No pulse report yet">A manual or scheduled pulse will establish the first top-10 baseline.</Empty>}</article><article className="panel focus-panel"><p className="kicker">Evidence-led focus</p><h2>{summary.data.recommendations[0]?.class ?? "Awaiting first audit"}</h2><p>{summary.data.recommendations[0]?.rationale ?? "Recommendations appear only after a completed query is classified from stored evidence."}</p><div className="chips">{summary.data.recommendations.slice(0, 3).map((item) => <span key={`${item.run_id}:${item.query_id}`}>{item.query} · {item.rank === null ? "not visible" : `#${item.rank}`}</span>)}</div></article></section>
-    <section className="panel trend-panel"><div className="panel-heading"><div><p className="kicker">Package signal</p><h2>Rolling 30-day downloads</h2></div><Link className="text-link" to="/history?profile=pulse&range=all">Open complete history →</Link></div><Status loading={stats.loading} error={stats.error}>{stats.data ? <MetricChart labels={stats.data.snapshots.map((item) => item.report_date ?? item.captured_at.slice(0, 10))} values={stats.data.snapshots.map((item) => item.downloads_30d)} label="Rolling 30-day downloads" color="#30d5f2" /> : null}</Status></section>
+    <section className="panel trend-panel"><div className="panel-heading"><div><p className="kicker">Package signal</p><h2>Rolling 30-day downloads</h2></div><Link className="text-link" to="/history?profile=full&range=all">Open complete history →</Link></div><Status loading={stats.loading} error={stats.error}>{stats.data ? <MetricChart labels={stats.data.snapshots.map((item) => item.report_date ?? item.captured_at.slice(0, 10))} values={stats.data.snapshots.map((item) => item.downloads_30d)} label="Rolling 30-day downloads" color="#30d5f2" /> : null}</Status></section>
     <section className="method-note"><strong>Bounded evidence, honest interpretation.</strong><p>{summary.data.interpretation} Pulse and full trends remain separate.</p></section>
   </> : null}</Status>;
 }
@@ -123,6 +128,8 @@ function QueryExplorer() {
 }
 
 function usePaginatedEvents(path: string | null) {
+  const activePath = useRef({path,generation:0});
+  if(activePath.current.path !== path) activePath.current = {path,generation:activePath.current.generation+1};
   const [state, setState] = useState<{ data: HistoryEventsPage | null; error: string | null; loading: boolean; loadingMore: boolean }>({ data: null, error: null, loading: Boolean(path), loadingMore: false });
   useEffect(() => {
     if (!path) {
@@ -137,7 +144,7 @@ function usePaginatedEvents(path: string | null) {
         if (!response.ok) throw new Error(value.error ?? `Request failed with HTTP ${response.status}.`);
         return value;
       })
-      .then((data) => setState({ data, error: null, loading: false, loadingMore: false }))
+      .then((data) => { if (!controller.signal.aborted) setState({ data, error: null, loading: false, loadingMore: false }); })
       .catch((error: unknown) => {
         if ((error as Error).name !== "AbortError") setState({ data: null, error: (error as Error).message, loading: false, loadingMore: false });
       });
@@ -147,11 +154,13 @@ function usePaginatedEvents(path: string | null) {
   const loadMore = async () => {
     if (!path || !state.data?.next_cursor || state.loadingMore) return;
     setState((current) => ({ ...current, loadingMore: true, error: null }));
+    const generation = activePath.current.generation;
     try {
       const separator = path.includes("?") ? "&" : "?";
       const response = await fetch(`${path}${separator}cursor=${encodeURIComponent(state.data.next_cursor)}`, { headers: { accept: "application/json" } });
       const value = await response.json() as HistoryEventsPage & { error?: string };
       if (!response.ok) throw new Error(value.error ?? `Request failed with HTTP ${response.status}.`);
+      if (activePath.current.path !== path || activePath.current.generation !== generation) return;
       setState((current) => ({
         data: current.data ? { ...value, events: [...current.data.events, ...value.events] } : value,
         error: null,
@@ -159,6 +168,7 @@ function usePaginatedEvents(path: string | null) {
         loadingMore: false,
       }));
     } catch (error) {
+      if (activePath.current.path !== path || activePath.current.generation !== generation) return;
       setState((current) => ({ ...current, error: (error as Error).message, loadingMore: false }));
     }
   };
@@ -203,9 +213,9 @@ function History() {
   const needsLatest = view.range !== "all" && view.range !== "custom";
   const ready = !needsLatest || !allStats.loading;
   const rangeQuery = `${dates.from ? `&from=${dates.from}` : ""}${dates.to ? `&to=${dates.to}` : ""}`;
-  const summaryPath = ready && !dates.error ? `/api/v1/history/summary?profile=${view.profile}${rangeQuery}` : null;
+  const summaryPath = ready && !dates.error ? `/api/v1/history/marketing?profile=${view.profile}${rangeQuery}` : null;
   const statsPath = ready && !dates.error ? `/api/v1/stats?canonical=1${rangeQuery}` : null;
-  const summary = useApi<HistorySummary>(summaryPath);
+  const summary = useApi<MarketingHistoryResponse>(summaryPath);
   const stats = useApi<{ snapshots: PackageSnapshot[] }>(statsPath);
   const [movementFilter, setMovementFilter] = useState<MovementFilter>("all");
   const [sort, setSort] = useState<MovementSort>("change");
@@ -239,36 +249,31 @@ function History() {
   };
 
   return <section className="page-section history-page">
-    <header className="page-heading"><p className="eyebrow">Historical visibility</p><h1>What moved, and when.</h1><p>Compare compatible pub.dev snapshots, separate numeric rank drops from proven disappearance, and follow package metrics without turning them into demand claims.</p></header>
+    <header className="page-heading"><p className="eyebrow">Historical visibility</p><h1>What moved, and when.</h1><p>Follow keyword improvements, declines, visibility recoveries, and changes to the searches we track.</p></header>
     <div className="history-controls" aria-label="Historical visibility filters">
       <label>Profile<select value={view.profile} onChange={(event) => setView({ profile: event.target.value as HistoryProfile })}><option value="pulse">Pulse · top 10</option><option value="full">Full · top 100</option></select></label>
       <fieldset><legend>UTC date range</legend><div className="segmented range-tabs">{(["30d", "90d", "1y", "all", "custom"] as HistoryRange[]).map((range) => <button type="button" key={range} aria-pressed={view.range === range} onClick={() => setView({ range })}>{range === "all" ? "All history" : range === "custom" ? "Custom" : range}</button>)}</div></fieldset>
       {view.range === "custom" && <div className="custom-dates"><label>From<input type="date" value={view.from} onChange={(event) => setView({ from: event.target.value })} /></label><label>To<input type="date" value={view.to} onChange={(event) => setView({ to: event.target.value })} /></label></div>}
     </div>
     {dates.error && <div className="state-card error" role="alert">{dates.error}</div>}
-    <Status loading={summary.loading || (needsLatest && allStats.loading)} error={summary.error ?? allStats.error}>
+    <Status loading={summary.loading || (needsLatest && allStats.loading)} error={summary.error ?? (needsLatest ? allStats.error : null)}>
       {summary.data ? <>
-        <div className="range-context"><span>{summary.data.range.snapshot_count} compatible {view.profile} snapshots</span><strong>{summary.data.range.first_report_date ? `${formatDate(summary.data.range.first_report_date)} → ${formatDate(summary.data.range.last_report_date)}` : "No compatible reports in this range"}</strong></div>
+        <HistoryCoverage summary={summary.data} />
+        <MarketingActivity key={summaryPath} data={summary.data} />
         {summary.data.net ? <>
-          <section className="movement-cards" aria-label="Net rank movement summary">
-            <article className="movement-card improved"><span>Improved queries</span><strong>{counts?.improved ?? 0}</strong><small>{number(counts?.positions_gained)} positions gained</small></article>
-            <article className="movement-card dropped"><span>Dropped queries</span><strong>{counts?.dropped ?? 0}</strong><small>{number(counts?.positions_lost)} positions lost</small></article>
-            <article className="movement-card found"><span>Newly found</span><strong>{counts?.found ?? 0}</strong><small>Entered the completed depth</small></article>
-            <article className="movement-card lost"><span>Lost visibility</span><strong>{counts?.lost_visibility ?? 0}</strong><small>Absence proven at depth</small></article>
-          </section>
-          <article className="panel history-table-panel"><div className="panel-heading"><div><p className="kicker">First-to-last net change</p><h2>{formatDate(summary.data.net.before.report_date)} to {formatDate(summary.data.net.after.report_date)}</h2></div><span>{counts?.withheld ?? 0} unsupported changes withheld</span></div><div className="segmented movement-tabs" role="group" aria-label="Movement outcome">{(["all", "improved", "dropped", "found", "lost_visibility"] as MovementFilter[]).map((outcome) => <button type="button" key={outcome} aria-pressed={movementFilter === outcome} onClick={() => setMovementFilter(outcome)}>{outcome === "lost_visibility" ? "Lost visibility" : outcome}</button>)}</div><div className="table-wrap"><table><thead><tr><th><button className="sort-button" type="button" onClick={() => changeSort("query")}>Query</button></th><th>Outcome</th><th><button className="sort-button" type="button" onClick={() => changeSort("before")}>Old rank</button></th><th><button className="sort-button" type="button" onClick={() => changeSort("after")}>New rank</button></th><th><button className="sort-button" type="button" onClick={() => changeSort("change")}>Change</button></th></tr></thead><tbody>{filteredMovements.map((item) => <tr key={item.query_id}><td><Link className="query-link" to={queryExplorerLink(view.profile, summary.data!.net!.after.id, item.query_id)}>{item.query}<small>{item.query_id}</small></Link></td><td><span className={`movement-badge ${item.outcome}`}>{movementName(item.outcome)}</span></td><td>{rankValue(item.before_rank)}</td><td>{rankValue(item.after_rank)}</td><td className={item.outcome === "improved" ? "good" : item.outcome === "dropped" ? "bad" : ""}>{movementChange(item)}</td></tr>)}</tbody></table>{!filteredMovements.length && <Empty title="No matching movements">Choose another outcome or date range.</Empty>}</div><div className="catalog-summary"><span>{summary.data.net.added.length} added</span><span>{summary.data.net.retired.length} retired</span><span>{summary.data.net.redefined.length} redefined</span><span>{counts?.unchanged ?? 0} unchanged</span><span>{counts?.not_visible ?? 0} not visible at either endpoint</span></div></article>
+          <article className="panel history-table-panel"><div className="panel-heading"><div><p className="kicker">First-to-last comparison · endpoints only</p><h2>{formatDate(summary.data.net.before.report_date)} to {formatDate(summary.data.net.after.report_date)}</h2></div><span>{counts?.withheld ?? 0} unsupported changes withheld</span></div><div className="segmented movement-tabs" role="group" aria-label="Movement outcome">{(["all", "improved", "dropped", "found", "lost_visibility"] as MovementFilter[]).map((outcome) => <button type="button" key={outcome} aria-pressed={movementFilter === outcome} onClick={() => setMovementFilter(outcome)}>{outcome === "lost_visibility" ? "Lost visibility" : outcome}</button>)}</div><div className="table-wrap"><table><thead><tr><th><button className="sort-button" type="button" onClick={() => changeSort("query")}>Query</button></th><th>Outcome</th><th><button className="sort-button" type="button" onClick={() => changeSort("before")}>Old rank</button></th><th><button className="sort-button" type="button" onClick={() => changeSort("after")}>New rank</button></th><th><button className="sort-button" type="button" onClick={() => changeSort("change")}>Change</button></th></tr></thead><tbody>{filteredMovements.map((item) => <tr key={item.query_id}><td><Link className="query-link" to={queryExplorerLink(view.profile, summary.data!.net!.after.id, item.query_id)}>{item.query}<small>{item.query_id}</small></Link></td><td><span className={`movement-badge ${item.outcome}`}>{movementName(item.outcome)}</span></td><td>{rankValue(item.before_rank)}</td><td>{rankValue(item.after_rank)}</td><td className={item.outcome === "improved" ? "good" : item.outcome === "dropped" ? "bad" : ""}>{movementChange(item)}</td></tr>)}</tbody></table>{!filteredMovements.length && <Empty title="No matching movements">Choose another outcome or date range.</Empty>}</div><div className="catalog-summary"><span>{summary.data.net.added.length} added</span><span>{summary.data.net.retired.length} retired</span><span>{summary.data.net.redefined.length} redefined</span><span>{counts?.unchanged ?? 0} unchanged</span><span>{counts?.not_visible ?? 0} not visible at either endpoint</span></div></article>
         </> : <Empty title={summary.data.range.snapshot_count === 1 ? "One compatible snapshot" : "No compatible snapshots"}>{summary.data.range.snapshot_count === 1 ? "At least two compatible reports are required to calculate movement." : "Try a wider range or the other profile."}</Empty>}
 
         <section className="history-section"><div className="section-heading"><div><p className="kicker">Adjacent transitions</p><h2>When movement happened</h2></div><span>Every compatible dated step</span></div>{summary.data.timeline.length ? <div className="transition-grid">{[...summary.data.timeline].reverse().map((item) => <article className="transition-card" key={`${item.before.id}:${item.after.id}`}><div><strong>{item.before.report_date} → {item.after.report_date}</strong><span>{item.after.published_version ? `Release ${item.after.published_version}` : "Version not captured"}</span></div><ul><li><b>{item.counts.improved}</b> improved</li><li><b>{item.counts.dropped}</b> dropped</li><li><b>{item.counts.found}</b> found</li><li><b>{item.counts.lost_visibility}</b> lost visibility</li></ul>{item.catalog_changed && <small>Catalog changed · {item.added} added, {item.retired} retired, {item.redefined} redefined</small>}</article>)}</div> : <Empty title="No adjacent transitions">This range needs at least two compatible snapshots.</Empty>}</section>
 
         <article className="panel event-panel"><div className="panel-heading"><div><p className="kicker">Movement event log</p><h2>Individual adjacent-snapshot changes</h2></div><span>{events.data?.total_events ?? 0} matching events</span></div><Status loading={events.loading} error={events.error}>{events.data?.events.length ? <><div className="table-wrap"><table><thead><tr><th>Transition</th><th>Query</th><th>Outcome</th><th>Rank change</th><th>Release</th></tr></thead><tbody>{events.data.events.map((event) => <tr key={`${event.before.id}:${event.after.id}:${event.movement.query_id}:${event.movement.outcome}`}><td>{event.before.report_date}<br /><span className="muted">to {event.after.report_date}</span></td><td><Link className="query-link" to={queryExplorerLink(view.profile, event.after.id, event.movement.query_id)}>{event.movement.query}<small>{event.movement.query_id}</small></Link></td><td><span className={`movement-badge ${event.movement.outcome}`}>{movementName(event.movement.outcome)}</span></td><td>{rankValue(event.movement.before_rank)} → {rankValue(event.movement.after_rank)} <b className={event.movement.outcome === "improved" ? "good" : event.movement.outcome === "dropped" ? "bad" : ""}>{movementChange(event.movement)}</b></td><td>{event.after.published_version ?? "—"}</td></tr>)}</tbody></table></div>{events.data.next_cursor && <button className="load-more" type="button" disabled={events.loadingMore} onClick={() => void events.loadMore()}>{events.loadingMore ? "Loading…" : "Load older events"}</button>}</> : <Empty title="No matching movement events">This range has no adjacent changes for the selected outcome.</Empty>}</Status></article>
 
-        {summary.data.excluded_runs.length > 0 && <details className="excluded-runs"><summary>{summary.data.excluded_runs.length} observations excluded from rank comparison</summary><ul>{summary.data.excluded_runs.map((run) => <li key={run.id}><strong>{run.report_date}</strong> · {run.profile} · {run.reason}</li>)}</ul></details>}
+        {summary.data.excluded_runs.length > 0 && <details className="excluded-runs"><summary>{summary.data.excluded_runs.length} observations excluded from rank comparison</summary><ul>{summary.data.excluded_runs.map((run) => <li key={run.id}><strong>{run.report_date}</strong> · {run.profile} · {run.reason === "skipped" ? "Scheduled observation skipped because a Full audit was active or completed." : run.reason === "pending" ? "Report is still being processed." : run.reason} · <Link to={`/reports/${run.id}`}>Report details</Link></li>)}</ul></details>}
         <section className="method-note"><strong>Dropped is not lost.</strong><p>{summary.data.interpretation}</p></section>
       </> : null}
     </Status>
 
-    <section className="history-section"><div className="section-heading"><div><p className="kicker">Package metrics</p><h2>Published signals over time</h2></div><span>Independent scales · UTC snapshots</span></div><Status loading={stats.loading} error={stats.error}>{stats.data ? snapshots.length ? <div className="metric-grid"><MetricPanel title="Rolling 30-day downloads" labels={metricLabels} values={snapshots.map((item) => item.downloads_30d)} color="#30d5f2" /><MetricPanel title="Likes" labels={metricLabels} values={snapshots.map((item) => item.likes)} color="#70e3a0" /><MetricPanel title="Pub points" labels={metricLabels} values={snapshots.map((item) => item.points)} color="#7f8cff" /></div> : <Empty title="No package metrics in this range">Try a wider date range.</Empty> : null}</Status></section>
+    <section className="history-section"><div className="section-heading"><div><p className="kicker">Package metrics</p><h2>Published signals over time</h2></div><span>Independent scales · UTC snapshots · All profiles</span></div><p className="muted">Package metrics use the selected date range across all profiles, independently of the rank comparison above.</p><Status loading={stats.loading} error={stats.error}>{stats.data ? snapshots.length ? <div className="metric-grid"><MetricPanel title="Rolling 30-day downloads" labels={metricLabels} values={snapshots.map((item) => item.downloads_30d)} color="#30d5f2" /><MetricPanel title="Likes" labels={metricLabels} values={snapshots.map((item) => item.likes)} color="#70e3a0" /><MetricPanel title="Pub points" labels={metricLabels} values={snapshots.map((item) => item.points)} color="#7f8cff" /></div> : <Empty title="No package metrics in this range">Try a wider date range.</Empty> : null}</Status></section>
   </section>;
 }
 

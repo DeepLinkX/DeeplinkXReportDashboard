@@ -179,7 +179,7 @@ export interface HistoricalRun {
 }
 
 export interface ExcludedHistoricalRun extends HistoricalRun {
-  exclusion_reason: "legacy-mixed" | "incomplete" | "mixed-depth" | "duplicate-date";
+  exclusion_reason: "legacy-mixed" | "incomplete" | "mixed-depth" | "duplicate-date" | "skipped" | "pending";
 }
 
 export function canonicalizeHistoricalRuns(
@@ -195,6 +195,10 @@ export function canonicalizeHistoricalRuns(
       excluded.push({ ...row, exclusion_reason: "legacy-mixed" });
     } else if (row.profile !== profile) {
       continue;
+    } else if (row.status === "skipped") {
+      excluded.push({ ...row, exclusion_reason: "skipped" });
+    } else if (["creating", "queued", "running", "finalizing"].includes(row.status)) {
+      excluded.push({ ...row, exclusion_reason: "pending" });
     } else if (row.status !== "complete" || !row.report_materialized) {
       excluded.push({ ...row, exclusion_reason: "incomplete" });
     } else if (row.effective_depth !== expectedDepth) {

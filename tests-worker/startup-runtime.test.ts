@@ -78,11 +78,11 @@ describe("durable startup recovery",()=>{
     await env.DB.prepare("UPDATE run_queries SET status='complete',rank=2,packages_json='[\"other\",\"deeplink_x\"]' WHERE run_id=? AND query_id=?").bind(run!.id,query!.query_id).run();
     await env.DB.prepare("UPDATE catalogs SET is_active=0").run();
     const response=await executeStartup(env,{...message,requestedAt:"2026-09-07T00:01:00Z"});
-    expect(response.body.run).toMatchObject({id:run!.id,report_date:"2026-09-05",catalog_version:run!.catalog_version,query_count:642});
-    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM run_queries WHERE run_id=?").bind(run!.id).first()).toEqual({n:642});
+    expect(response.body.run).toMatchObject({id:run!.id,report_date:"2026-09-05",catalog_version:run!.catalog_version,query_count:catalog.selection.profile_counts.full});
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM run_queries WHERE run_id=?").bind(run!.id).first()).toEqual({n:catalog.selection.profile_counts.full});
     expect(await env.DB.prepare("SELECT rank,status,packages_json FROM run_queries WHERE run_id=? AND query_id=?").bind(run!.id,query!.query_id).first()).toMatchObject({rank:2,status:"complete",packages_json:'["other","deeplink_x"]'});
-    expect(dispatch.mock.calls.flatMap(([messages])=>messages).length).toBe(641);
-    await executeStartup(env,message);expect(dispatch.mock.calls.flatMap(([messages])=>messages).length).toBe(641);
+    expect(dispatch.mock.calls.flatMap(([messages])=>messages).length).toBe(catalog.selection.profile_counts.full - 1);
+    await executeStartup(env,message);expect(dispatch.mock.calls.flatMap(([messages])=>messages).length).toBe(catalog.selection.profile_counts.full - 1);
     expect(await startupStatus(env,message.operationId)).toMatchObject({status:"started",run_id:run!.id});
   });
   it("resumes an interrupted dispatch cursor without fetching snapshots again",async()=>{

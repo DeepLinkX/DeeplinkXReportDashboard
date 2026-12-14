@@ -10,7 +10,8 @@ const analyze=(name:string,description:string,documentation="")=>analyzePackage(
 describe("capability discovery",()=>{
  it("covers every public action and the requested app/store variants",()=>{
   for(const term of ["whatsapp share","whatsapp share text","telegram profile","telegram open profile","play store app page","play store open app page","ios app store review"]) expect(catalog.queries.some(q=>q.query.toLowerCase()===term)).toBe(true);
-  expect(inventory).toHaveLength(166);
+  expect(inventory).toHaveLength(185);
+  expect(inventory.some(c=>c.api==='WhatsApp.chatByUsername')).toBe(true);
   for(const action of inventory) expect(action.query_ids.length).toBeGreaterThan(0);
   expect(catalog.queries.some(q=>q.query==="WhatsApp macos")).toBe(false);
   expect(inventory.find(c=>c.api==="Telegram.sendMessageByPhoneNumber")?.documentation_warnings.length).toBe(1);

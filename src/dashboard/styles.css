@@ -227,3 +227,41 @@ footer p { margin: 0; }
 .directory-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 20px 0; }
 .directory-pagination button { padding: 10px 16px; cursor: pointer; }
 .directory-pagination button:disabled { opacity: .45; cursor: default; }
+
+.marketing-note { max-width: 75ch; color: var(--muted); line-height: 1.7; font-size: .9rem; }
+.marketing-activity { margin-top: 32px; }
+.marketing-cards { grid-template-columns: repeat(5,minmax(0,1fr)); }
+.marketing-cards button { text-align: left; color: inherit; font: inherit; cursor: pointer; box-shadow: none; min-height: 200px; gap: 8px; }
+.marketing-cards button[aria-pressed="true"], .action-presets button[aria-pressed="true"] { border-color: var(--cyan); background: color-mix(in srgb,var(--cyan) 9%,var(--panel-solid)); }
+.marketing-cards button:hover { border-color: var(--cyan); }
+.marketing-cards small { line-height: 1.5; font-size: .75rem; }
+.visibility-charts { grid-template-columns: repeat(2,minmax(0,1fr)); margin-top: 24px; }
+.tracking-chart { margin-top: 20px; }
+.observation-details { margin: 22px 0; color: var(--muted); }
+.observation-details summary { cursor: pointer; padding: 14px 0; }
+.action-presets { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0; }
+.action-presets .load-more, .section-heading .load-more { margin-top: 0; }
+.marketing-filters { align-items: end; flex-wrap: wrap; }
+.marketing-filters label { flex: 1 1 150px; min-width: 0; }
+.marketing-filters input, .marketing-filters select { width: 100%; min-width: 0; }
+.keyword-performance { min-width: 1100px; }
+.keyword-performance td { font-variant-numeric: tabular-nums; }
+.keyword-performance td small { display: block; color: var(--muted); font-size: .72rem; margin-top: 6px; line-height: 1.5; }
+.keyword-pagination { display: flex; align-items: center; justify-content: space-between; gap: 14px; color: var(--muted); }
+.keyword-detail { margin-top: 28px; scroll-margin-top: 30px; }
+button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 4px; }
+@media(max-width:1100px) { .marketing-cards { grid-template-columns: repeat(3,minmax(0,1fr)); } }
+@media(max-width:700px) { .marketing-cards { grid-template-columns: repeat(2,minmax(0,1fr)); } .visibility-charts { grid-template-columns: 1fr; } .marketing-cards button { padding: 16px; } }
+@media(max-width:400px) { .marketing-cards { grid-template-columns: 1fr; } }
+
+.history-page { padding-top: 30px; min-width: 0; }
+.history-page .page-heading { margin-bottom: 24px; }
+.history-page .page-heading .eyebrow { display: none; }
+.history-page .page-heading h1 { font-size: clamp(2rem,4vw,3rem); }
+.history-page .page-heading > p:last-child { margin-top: 14px; font-size: 1rem; }
+.history-page .segmented { flex-wrap: wrap; max-width: 100%; }
+.history-page .table-wrap { max-width: 100%; }
+.history-page .metric-grid { min-width: 0; }
+.visibility-charts > .panel { min-width: 0; }
+.keyword-detail { overflow-wrap: anywhere; }
+@media(max-width:700px) { .visibility-charts { grid-template-columns: minmax(0,1fr); } .range-context > strong { display: block; margin-top: 6px; overflow-wrap: anywhere; } }

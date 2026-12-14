@@ -1,3 +1,4 @@
+import { aggregateMarketingHistory, marketingTracker, type MarketingQuery } from "../shared/marketing-history.js";
 import {
   canonicalizeHistoricalRuns,
   compareQuerySets,
@@ -63,15 +64,15 @@ function chunks<T>(values: T[], size: number): T[][] {
   return result;
 }
 
-async function queryMaps(env: Env, runs: HistoricalRun[]): Promise<Map<string, MovementQuery[]>> {
-  const result = new Map(runs.map((run) => [run.id, [] as MovementQuery[]]));
+async function queryMaps(env: Env, runs: HistoricalRun[]): Promise<Map<string, MarketingQuery[]>> {
+  const result = new Map(runs.map((run) => [run.id, [] as MarketingQuery[]]));
   for (const batch of chunks(runs.map((run) => run.id), 50)) {
     const placeholders = batch.map(() => "?").join(", ");
     const rows = await env.DB.prepare(
-      `SELECT run_id, query_id, query, definition_hash, rank, requested_depth,
+      `SELECT run_id, query_id, query, lane, product_area, product_fit, definition_hash, rank, requested_depth,
         actual_depth, exhausted, status
        FROM run_queries WHERE run_id IN (${placeholders}) ORDER BY run_id, query_id`,
-    ).bind(...batch).all<MovementQuery & { run_id: string }>();
+    ).bind(...batch).all<MarketingQuery & { run_id: string }>();
     for (const row of rows.results) result.get(row.run_id)?.push(row);
   }
   return result;
@@ -127,20 +128,28 @@ function compareRuns(before: HistoricalRun, after: HistoricalRun, queries: Map<s
 export async function historySummary(env: Env, url: URL): Promise<Record<string, unknown>> {
   const filters = historyFilters(url);
   const selected = await historicalRuns(env, filters);
-  const [queries, versions] = await Promise.all([queryMaps(env, selected.reports), versionMaps(env, selected.reports)]);
+  const versions = await versionMaps(env, selected.reports);
   const reports = selected.reports.map((run) => report(run, versions.get(run.id)));
   const timeline = [];
-  for (let index = 1; index < selected.reports.length; index += 1) {
-    const before = selected.reports[index - 1];
-    const after = selected.reports[index];
-    timeline.push(transition(before, after, compareRuns(before, after, queries), versions));
+  let first: MovementQuery[] = [];
+  let previous: MovementQuery[] = [];
+  let priorRun: HistoricalRun | undefined;
+  for (const group of chunks(selected.reports,12)) {
+    const queries = await queryMaps(env,group);
+    for (const run of group) {
+      const current = queries.get(run.id) ?? [];
+      if (priorRun) timeline.push(transition(priorRun,run,compareQuerySets(previous,current),versions));
+      else first = current;
+      priorRun = run;
+      previous = current;
+    }
   }
 
   let net: Record<string, unknown> | null = null;
   if (selected.reports.length >= 2) {
     const before = selected.reports[0];
     const after = selected.reports[selected.reports.length - 1];
-    const comparison = compareRuns(before, after, queries);
+    const comparison = compareQuerySets(first,previous);
     net = {
       before: report(before, versions.get(before.id)),
       after: report(after, versions.get(after.id)),
@@ -222,46 +231,79 @@ export async function historyEvents(env: Env, url: URL): Promise<Record<string, 
   const outcomes = requestedOutcomes(url);
   const limit = historyPageLimit(url.searchParams.get("limit"));
   const selected = await historicalRuns(env, filters);
-  const [queries, versions] = await Promise.all([queryMaps(env, selected.reports), versionMaps(env, selected.reports)]);
-  const events: Array<{
-    before: ReturnType<typeof report>;
-    after: ReturnType<typeof report>;
-    movement: QueryMovement;
-  }> = [];
-  for (let index = 1; index < selected.reports.length; index += 1) {
-    const before = selected.reports[index - 1];
-    const after = selected.reports[index];
-    const comparison = compareRuns(before, after, queries);
-    for (const movement of comparison.movements) {
-      if (!outcomes.has(movement.outcome)) continue;
-      events.push({
-        before: report(before, versions.get(before.id)),
-        after: report(after, versions.get(after.id)),
-        movement,
-      });
+  const cursor = url.searchParams.get("cursor");
+  const key = cursor ? decodeHistoryCursor(cursor) : null;
+  const versions = await versionMaps(env,selected.reports);
+  const page: Array<{before:ReturnType<typeof report>; after:ReturnType<typeof report>; movement:QueryMovement}> = [];
+  let matched = !key;
+  let total = 0;
+  let more = false;
+  // Canonical runs are unique per day. Traverse transitions newest first and
+  // retain only the requested page while still counting all filtered events.
+  const descending = [...selected.reports].reverse();
+  let after: HistoricalRun | undefined;
+  let later: MovementQuery[] = [];
+  for (const group of chunks(descending,12)) {
+    const queries = await queryMaps(env,group);
+    for (const before of group) {
+      const earlier = queries.get(before.id) ?? [];
+      if (after) {
+        const movements = compareQuerySets(earlier,later).movements.filter(m=>outcomes.has(m.outcome));
+        total += movements.length;
+        if (!more) {
+          movements.sort((a,b)=>a.query.localeCompare(b.query)||a.outcome.localeCompare(b.outcome));
+          const pair = {before:report(before,versions.get(before.id)),after:report(after,versions.get(after.id))};
+          for (const movement of movements) {
+            const event = {...pair,movement};
+            if (!matched) { matched = eventKey(event) === key; continue; }
+            if (page.length === limit) { more=true; break; }
+            page.push(event);
+          }
+        }
+      }
+      after = before;
+      later = earlier;
     }
   }
-  events.sort((left, right) =>
-    right.after.report_date.localeCompare(left.after.report_date)
-      || right.before.report_date.localeCompare(left.before.report_date)
-      || left.movement.query.localeCompare(right.movement.query)
-      || left.movement.outcome.localeCompare(right.movement.outcome));
+  if (!matched) throw new HistoryInputError("History cursor does not match this filtered timeline.");
+  return {
+    profile: filters.profile, events: page, next_cursor: more ? encodeHistoryCursor(eventKey(page.at(-1)!)) : null,
+    page_size: page.length, total_events: total,
+  };
+}
 
-  const cursor = url.searchParams.get("cursor");
-  let start = 0;
-  if (cursor) {
-    const key = decodeHistoryCursor(cursor);
-    const index = events.findIndex((event) => eventKey(event) === key);
-    if (index < 0) throw new HistoryInputError("History cursor does not match this filtered timeline.");
-    start = index + 1;
+export async function historyMarketing(env: Env, url: URL) {
+  const normalized = new URL(url);
+  if (!normalized.searchParams.has("profile")) normalized.searchParams.set("profile", "full");
+  const filters = historyFilters(normalized);
+  const context = await historicalRuns(env, { ...filters, from: null });
+  const selected = context.reports.filter(run => !filters.from || run.report_date >= filters.from);
+  const tracking = marketingTracker();
+  const prior = selected.length ? context.reports.slice(0,context.reports.length-selected.length) : [];
+  for (const group of chunks(prior,12)) {
+    const rows = await env.DB.prepare(`SELECT run_id,query_id,query,definition_hash,rank,requested_depth,actual_depth,exhausted,status
+      FROM run_queries WHERE run_id IN (${group.map(()=>"?").join(",")})`)
+      .bind(...group.map(run=>run.id)).all<MovementQuery & {run_id:string}>();
+    const maps = new Map(group.map(run=>[run.id,new Map<string,MovementQuery>()]));
+    for (const row of rows.results) maps.get(row.run_id)!.set(row.query_id,row);
+    for (const run of group) {
+      const current = maps.get(run.id)!;
+      for (const row of current.values()) tracking.observe(row,run.report_date);
+      tracking.previous = current;
+    }
   }
-  const page = events.slice(start, start + limit);
-  const last = page.at(-1);
+  const [queries, versions] = await Promise.all([queryMaps(env, selected), versionMaps(env, selected)]);
+  const reports = selected.map(run => report(run, versions.get(run.id)));
+  const first = selected[0]; const last = selected.at(-1);
+  const comparison = first && last && first.id !== last.id ? compareRuns(first,last,queries) : null;
   return {
     profile: filters.profile,
-    events: page,
-    next_cursor: start + page.length < events.length && last ? encodeHistoryCursor(eventKey(last)) : null,
-    page_size: page.length,
-    total_events: events.length,
+    range: { from: filters.from, to: filters.to, first_report_date: first?.report_date ?? null, last_report_date: last?.report_date ?? null, snapshot_count: reports.length },
+    reports,
+    excluded_runs: context.excluded.filter(run => !filters.from || run.report_date >= filters.from).map(run => ({id:run.id,profile:run.profile,report_date:run.report_date,depth:run.effective_depth,status:run.status,trigger_source:run.trigger_source,reason:run.exclusion_reason})),
+    net: comparison ? { before:reports[0], after:reports.at(-1)!,counts:movementCounts(comparison.movements),...comparison } : null,
+    timeline: selected.slice(1).map((run,index) => transition(selected[index],run,compareRuns(selected[index],run,queries),versions)),
+    analytics: aggregateMarketingHistory(selected,queries,filters.from,filters.to,tracking),
+    interpretation: "Unique keyword counts cover every compatible adjacent transition in the selected range. A keyword may appear in multiple outcomes. Rank visibility is not search volume, traffic, conversion, or demand.",
   };
 }

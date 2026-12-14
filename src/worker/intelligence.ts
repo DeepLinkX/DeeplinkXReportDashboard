@@ -1,10 +1,11 @@
+import { isD1DailyQuotaError } from "./quota.js";
 import bundledCatalog from "../../catalog/catalog-v3.json";
 import discovery from "../../catalog/discovery.json";
 import { analyzePackage, ANALYSIS_VERSION, plausibleOutbound, readmeText } from "../shared/competitor-analysis.js";
 import { normalize, sha256Hex, stableJson } from "../shared/catalog.js";
 import { DIRECTORY_FILTERS, DIRECTORY_SORTS, type IntelligencePackage, type PackageAnalysis, type ProductCapability } from "../shared/intelligence.js";
 import { applicablePolicy, policyFor, reviewPolicyStatement, evidenceSnapshot, unchangedNoiseSql } from "./review-policy.js";
-import { recordDiagnostic, storeRawBody, enforceRetention } from "./retention.js";
+import { recordDiagnostic, storeRawBody } from "./retention.js";
 import { retryDelay } from "./scanner.js";
 import { beforePubdevRequest, recordPubdevThrottle, PubdevDeferredError } from "./pubdev.js";
 import { RetryableCompetitorError, PermanentCompetitorError, updatePackageComparisons } from "./competitors.js";
@@ -43,14 +44,17 @@ async function capturedFetch(env: Env, url: string, purpose: string, attempts: n
   if (response.status === 403) { await response.body?.cancel(); await recordPubdevThrottle(env,43200,response); throw new PubdevDeferredError(43200); }
   if (response.status === 429 || response.status >= 500) {
     await response.body?.cancel();
-    if (response.status === 429) await recordPubdevThrottle(env,retryDelay(response,attempts),response);
+    if (response.status === 429 || response.headers.has("retry-after")) await recordPubdevThrottle(env,retryDelay(response,attempts),response);
     throw new RetryableCompetitorError(`pub.dev returned HTTP ${response.status}.`, retryDelay(response, attempts), "intelligence-upstream");
   }
   if (!response.ok) { await response.body?.cancel(); throw new PermanentCompetitorError(`pub.dev returned HTTP ${response.status}.`, "intelligence-unavailable"); }
   const reader = response.body?.getReader();
   const decoder = new TextDecoder(); let body = ""; let bytes = 0;
   if (reader) while (true) {
-    const next = await reader.read(); if (next.done) break;
+    let next;
+    try { next = await reader.read(); }
+    catch { throw new RetryableCompetitorError("Interrupted upstream response.",retryDelay(null,attempts),"intelligence-body"); }
+    if (next.done) break;
     bytes += next.value.byteLength;
     if (bytes > 2_000_000) { await reader.cancel(); throw new PermanentCompetitorError("Upstream response exceeded the 2 MB limit.", "intelligence-too-large"); }
     body += decoder.decode(next.value, { stream: true });
@@ -61,7 +65,7 @@ async function capturedFetch(env: Env, url: string, purpose: string, attempts: n
 }
 
 async function stageError(env: Env, name: string, stage: "metadata" | "metrics" | "documentation", error: unknown): Promise<void> {
-  if (error instanceof PubdevDeferredError) throw error;
+  if (error instanceof PubdevDeferredError || isD1DailyQuotaError(error)) throw error;
   await env.DB.prepare(`UPDATE competitor_registry SET ${stage}_error=?,refresh_status='partial',updated_at=? WHERE package_name=?`)
     .bind(error instanceof Error ? error.message.slice(0, 300) : "Upstream failure", now(), name).run();
   if (error instanceof RetryableCompetitorError) throw error;
@@ -147,11 +151,13 @@ export async function refreshPackage(env: Env, name: string, attempts = 1, runId
     } catch (error) { await stageError(env, name, "metrics", error); }
     await recalculatePackagePriority(env, name);
   }
-  await env.DB.prepare("UPDATE competitor_registry SET processing_status=? WHERE package_name=?")
-    .bind(policy.decision ? "reused_decision" : policy.policy?.state === "reopened" ? "pending_review" : metricsEligible ? "metrics_eligible" : "classified", name).run();
-  await env.DB.prepare(`UPDATE competitor_registry SET analysis_json=?,relationship=?,evidence_hash=?,product_commit=?,classifier_version=?,
-    refresh_status=CASE WHEN metadata_error IS NOT NULL OR metrics_error IS NOT NULL OR documentation_error IS NOT NULL THEN 'partial' ELSE 'complete' END,updated_at=? WHERE package_name=?`)
-    .bind(JSON.stringify(analysis), analysis.relationship, hash, catalog.source_commit, ANALYSIS_VERSION, now(), name).run();
+  const processing = policy.decision ? "reused_decision" : policy.policy?.state === "reopened" ? "pending_review" : metricsEligible ? "metrics_eligible" : "classified";
+  const refresh = "CASE WHEN metadata_error IS NOT NULL OR metrics_error IS NOT NULL OR documentation_error IS NOT NULL THEN 'partial' ELSE 'complete' END";
+  await env.DB.prepare(`UPDATE competitor_registry SET analysis_json=?1,relationship=?2,evidence_hash=?3,product_commit=?4,classifier_version=?5,
+    processing_status=?6, refresh_status=${refresh},updated_at=?7 WHERE package_name=?8 AND
+    (analysis_json IS NOT ?1 OR relationship IS NOT ?2 OR evidence_hash IS NOT ?3 OR product_commit IS NOT ?4
+     OR classifier_version IS NOT ?5 OR processing_status IS NOT ?6 OR refresh_status IS NOT (${refresh}))`)
+    .bind(JSON.stringify(analysis), analysis.relationship, hash, catalog.source_commit, ANALYSIS_VERSION, processing, now(), name).run();
   await recalculatePackagePriority(env, name);
   const enriched = directoryPackage((await env.DB.prepare("SELECT * FROM competitor_registry WHERE package_name=?").bind(name).first<RegistryRow>())!);
   if (row.evidence_hash !== hash || row.product_commit !== catalog.source_commit) await updatePackageComparisons(env, enriched);
@@ -221,6 +227,28 @@ export function filterDirectory(items: IntelligencePackage[], options: Record<st
   });
 }
 
+// Warm isolates reuse the global summary across different filters and pages.
+// A durable revision invalidates it across isolates. Public reads never write to D1.
+const summaries = new WeakMap<D1Database,{revision:string;expires:number;value:object}>();
+async function directorySummary(env: Env) {
+  const revision = await env.DB.prepare("SELECT value_json FROM system_state WHERE key='directory-revision'").first<string>("value_json") ?? "";
+  const saved = summaries.get(env.DB);
+  if (saved && saved.revision===revision && saved.expires>Date.now()) return saved.value;
+  const rows = await env.DB.batch<Record<string,unknown>>([
+    env.DB.prepare(`SELECT COUNT(*) AS registered,SUM(evidence_hash!='') AS classified,SUM(relationship='unknown') AS unresolved,SUM(refresh_status='partial') AS partial FROM competitor_registry`),
+    env.DB.prepare("SELECT status,COUNT(*) AS count FROM intelligence_jobs GROUP BY status"),
+    env.DB.prepare("SELECT DISTINCT j.value FROM competitor_registry cr,json_each(cr.analysis_json,'$.providers') j ORDER BY j.value"),
+    env.DB.prepare("SELECT DISTINCT j.value FROM competitor_registry cr,json_each(cr.analysis_json,'$.actions') j ORDER BY j.value"),
+    env.DB.prepare("SELECT DISTINCT j.value FROM competitor_registry cr,json_each(cr.score_json,'$.platforms') j ORDER BY j.value"),
+  ]);
+  const value = {
+    coverage:{...rows[0].results[0],jobs:rows[1].results,supplemental_queries:Math.min(200,discovery.queries.length),deferred_queries:Math.max(0,discovery.queries.length-200)},
+    facets:{providers:rows[2].results.map(r=>r.value),actions:rows[3].results.map(r=>r.value),platforms:rows[4].results.map(r=>r.value)},
+  };
+  summaries.set(env.DB,{revision,expires:Date.now()+60_000,value});
+  return value;
+}
+
 export async function directoryResponse(env: Env, url: URL): Promise<unknown> {
   const options = directoryOptions(url);
   const clauses:string[]=[];const parameters:(string|number)[]=[];
@@ -246,15 +274,9 @@ export async function directoryResponse(env: Env, url: URL): Promise<unknown> {
       ORDER BY (${sort}) IS NULL,${sort} ${options.order==="asc"?"ASC":"DESC"},cr.package_name LIMIT ? OFFSET ?`)
       .bind(...parameters,Number(options.limit),(Number(options.page)-1)*Number(options.limit)),
     env.DB.prepare(`SELECT COUNT(*) AS total ${from} ${where}`).bind(...parameters),
-    env.DB.prepare(`SELECT COUNT(*) AS registered,SUM(evidence_hash!='') AS classified,SUM(relationship='unknown') AS unresolved,SUM(refresh_status='partial') AS partial FROM competitor_registry`),
-    env.DB.prepare("SELECT status,COUNT(*) AS count FROM intelligence_jobs GROUP BY status"),
-    env.DB.prepare("SELECT DISTINCT j.value FROM competitor_registry cr,json_each(cr.analysis_json,'$.providers') j ORDER BY j.value"),
-    env.DB.prepare("SELECT DISTINCT j.value FROM competitor_registry cr,json_each(cr.analysis_json,'$.actions') j ORDER BY j.value"),
-    env.DB.prepare("SELECT DISTINCT j.value FROM competitor_registry cr,json_each(cr.score_json,'$.platforms') j ORDER BY j.value"),
   ]);
   return {competitors:results[0].results.map(directoryPackage),total:results[1].results[0].total,page:Number(options.page),limit:Number(options.limit),
-    coverage:{...results[2].results[0],jobs:results[3].results,supplemental_queries:Math.min(200,discovery.queries.length),deferred_queries:Math.max(0,discovery.queries.length-200)},
-    facets:{providers:results[4].results.map(r=>r.value),actions:results[5].results.map(r=>r.value),platforms:results[6].results.map(r=>r.value)},
+    ...await directorySummary(env),
     product_commit:catalog.source_commit,classifier_version:ANALYSIS_VERSION};
 }
 
@@ -264,8 +286,9 @@ export async function packageResponse(env: Env, name: string): Promise<unknown |
   if (!row) return null;
   const evidence = await env.DB.prepare("SELECT * FROM competitor_discoveries WHERE package_name=? ORDER BY captured_at DESC LIMIT 200").bind(name).all();
   const metrics = await env.DB.prepare("SELECT captured_at,metrics_json FROM competitor_metric_observations WHERE package_name=? ORDER BY captured_at DESC LIMIT 100").bind(name).all<{ captured_at: string; metrics_json: string }>();
+  const providers = parse<PackageAnalysis>(row.analysis_json, {} as PackageAnalysis).providers ?? [];
   return { processing_policy: await policyFor(env,name).then(p=>p?{state:p.state,scope:p.scope,reason:p.reason,reopened_at:p.reopened_at,reopen_reason:p.reopen_reason}:null), package: directoryPackage(row), discoveries: evidence.results, metrics: metrics.results.map((m) => ({ captured_at: m.captured_at, ...JSON.parse(m.metrics_json) })),
-    documentation_excerpt: String(row.documentation_text ?? "").slice(0, 6000), product_capabilities: catalog.capabilities.filter((c) => parse<PackageAnalysis>(row.analysis_json, {} as PackageAnalysis).providers?.includes(c.provider)) };
+    documentation_excerpt: String(row.documentation_text ?? "").slice(0, 6000), product_capabilities: catalog.capabilities.filter((c) => providers.includes(c.provider)) };
 }
 
 async function queueJob(env: Env, id: string, runId: string | null, kind: Job["kind"], subject: string): Promise<void> {
@@ -348,9 +371,9 @@ export async function startIntelligence(env: Env, key: string, runId?: string, f
   return { searches,key,status:"accepted" };
 }
 
-export async function processIntelligenceJob(env: Env, jobId: string, attempts: number): Promise<void> {
+export async function processIntelligenceJob(env: Env, jobId: string, attempts: number): Promise<boolean> {
   const job = await env.DB.prepare("SELECT * FROM intelligence_jobs WHERE id=?").bind(jobId).first<Job>();
-  if (!job || job.status === "complete") return;
+  if (!job || job.status === "complete") return false;
   await env.DB.prepare("UPDATE intelligence_jobs SET status='running',updated_at=? WHERE id=?").bind(now(),jobId).run();
   if (job.kind === "dispatch" && job.id.endsWith(":review-priority")) {
     const result = await recalculatePriorityBatch(env, JSON.parse(job.subject));
@@ -362,10 +385,9 @@ export async function processIntelligenceJob(env: Env, jobId: string, attempts: 
       await env.DB.prepare("UPDATE intelligence_jobs SET status='complete',result_count=result_count+?,updated_at=? WHERE id=?")
         .bind(result.processed,now(),jobId).run();
     }
-    return;
+    return result.updated > 0 || result.next_cursor === null;
   }
   if (job.kind === "dispatch") {
-    await enforceRetention(env);
     const planned=await env.DB.prepare("SELECT id FROM intelligence_jobs WHERE status='planned' AND kind IN ('package','search') AND substr(id,1,?)=? ORDER BY id LIMIT 100")
       .bind(job.subject.length,job.subject).all<{id:string}>();
     if (planned.results.length) {
@@ -375,21 +397,23 @@ export async function processIntelligenceJob(env: Env, jobId: string, attempts: 
     }
     if (planned.results.length===100) await env.SCAN_QUEUE.send({kind:"intelligence",jobId});
     else await env.DB.prepare("UPDATE intelligence_jobs SET status='complete',updated_at=? WHERE id=?").bind(now(),jobId).run();
-    return;
+    return true;
   }
   if (job.kind === "package" && job.id.includes(":metrics:package:")) {
     const {scheduleRoutineMetrics}=await import('./review-operations.js');
     await scheduleRoutineMetrics(env,job.run_id??job.id.split(':metrics:')[0],job.subject);
-    await env.DB.prepare("UPDATE intelligence_jobs SET status='complete',outcome='metrics_delegated',updated_at=? WHERE id=?").bind(now(),jobId).run();return;
+    await env.DB.prepare("UPDATE intelligence_jobs SET status='complete',outcome='metrics_delegated',updated_at=? WHERE id=?").bind(now(),jobId).run();return true;
   }
   if (job.kind === "package") {
     const result = await refreshPackage(env,job.subject,attempts,job.run_id??undefined,job.id.includes(":metrics:package:") || job.id.includes(":unresolved:package:") ? job.created_at : undefined,job.id.includes(":unresolved:package:"));
     await env.DB.prepare("UPDATE intelligence_jobs SET status='complete',outcome=?,error=NULL,updated_at=? WHERE id=?").bind(result.processing_status,now(),jobId).run();
-    return;
+    return true;
   }
   const url = new URL("https://pub.dev/api/search");url.searchParams.set("q",job.subject);url.searchParams.set("page",String(job.next_page));
   const data = upstreamJson(await capturedFetch(env,url.toString(),`competitor-discovery:${job.subject}:${job.next_page}`,attempts,job.run_id??undefined), attempts);
-  if (!Array.isArray(data.packages) || data.packages.some((p: {package?:unknown}) => typeof p.package !== "string" || !validPackageName(p.package))) throw new RetryableCompetitorError("Invalid discovery search response.",retryDelay(null,attempts),"discovery-invalid");
+  if (!Array.isArray(data?.packages) || data.packages.length > 10 ||
+      data.packages.some((p: {package?:unknown}) => typeof p?.package !== "string" || !validPackageName(p.package)) ||
+      new Set(data.packages.map((p:{package:string})=>p.package)).size !== data.packages.length) throw new RetryableCompetitorError("Invalid discovery search response.",retryDelay(null,attempts),"discovery-invalid");
   const stamp = now();
   for (const [index,item] of data.packages.entries()) {
     if (item.package===env.PACKAGE_NAME) continue;
@@ -402,6 +426,7 @@ export async function processIntelligenceJob(env: Env, jobId: string, attempts: 
   await env.DB.prepare("UPDATE intelligence_jobs SET next_page=?,result_count=result_count+?,status=?,error=NULL,updated_at=? WHERE id=?")
     .bind(job.next_page+1,data.packages.length,done?"complete":"queued",stamp,jobId).run();
   if (!done) await env.SCAN_QUEUE.send({kind:"intelligence",jobId});
+  return true;
 }
 
 export async function failIntelligenceJob(env: Env, id: string, error: unknown, permanent: boolean): Promise<void> {

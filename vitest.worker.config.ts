@@ -9,7 +9,7 @@ export default defineConfig(async () => {
       main: "./src/worker/index.ts",
       additionalExports: { PublicAPI: "WorkerEntrypoint" },
       miniflare: {
-        compatibilityDate: "2026-08-22",
+        compatibilityDate: "2026-08-27",
         bindings: { TEST_MIGRATIONS: migrations, D1_WRITES_PAUSED: "false" },
       },
       wrangler: { configPath: "./wrangler.jsonc" },

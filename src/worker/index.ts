@@ -4,13 +4,14 @@ import type { AuditQueueMessage } from "../shared/types.js";
 import { handlePublicApi, handleUncachedApi } from "./api.js";
 import {
   MUTABLE_CACHE_TAG,
+  HISTORY_TAG, COMPETITORS_TAG, DIRECTORY_TAG, markCompetitorsDirty, consumeCompetitorPurge,
   canonicalPublicRequest,
   purgePublicCacheTags,
   runCacheTag,
 } from "./cache.js";
 import { executeStartup, failStartup, startupMessage } from "./startup.js";
-import { finalizeRun } from "./reports.js";
-import { recordDiagnostic } from "./retention.js";
+import { finalizeRun, finishIntelligencePhase } from "./reports.js";
+import { recordDiagnostic, pruneRetention, recordFullGrowth } from "./retention.js";
 import { markDeadLetter } from "./run-service.js";
 import { RetryableScanError, recordRetry, scanQuery, retryDelay } from "./scanner.js";
 import { startIntelligence, processIntelligenceJob, failIntelligenceJob } from "./intelligence.js";
@@ -45,6 +46,12 @@ async function invalidatePublicCache(
   tags: string[],
   runId?: string,
 ): Promise<void> {
+  if (tags.includes(COMPETITORS_TAG) || tags.includes(DIRECTORY_TAG)) {
+    try {
+      await env.DB.prepare("INSERT OR REPLACE INTO system_state(key,value_json,updated_at) VALUES('directory-revision',?,?)")
+        .bind(JSON.stringify(crypto.randomUUID()),new Date().toISOString()).run();
+    } catch { console.warn("directory-revision-unavailable"); }
+  }
   const outcome = await purgePublicCacheTags(context.exports.PublicAPI, tags);
   if (outcome.success) return;
   const detail = `Public API cache purge failed for ${tags.join(", ")}: ${outcome.detail ?? "unknown failure"}`;
@@ -65,27 +72,46 @@ async function invalidatePublicCache(
   }
 }
 
+// Cache maintenance is best-effort. Never replay a completed upstream job if
+// the separate delayed invalidation could not be scheduled.
+async function scheduleCompetitorPurge(env: Env) {
+  try { await markCompetitorsDirty(env); }
+  catch { console.warn(JSON.stringify({event:"competitor-purge-scheduling-failed"})); }
+}
+
 async function handleQueueMessage(
   message: Message<AuditQueueMessage>,
   env: Env,
   context: ExecutionContext,
 ): Promise<void> {
+  if (message.body.kind === "prune-retention") {
+    if (await pruneRetention(env,message.body.cutoff)) await invalidatePublicCache(context,env,[MUTABLE_CACHE_TAG]);
+    message.ack();
+    return;
+  }
+  if (message.body.kind === "flush-competitors") {
+    if (await consumeCompetitorPurge(env,message.body.token)) {
+      await invalidatePublicCache(context,env,[COMPETITORS_TAG]);
+      await env.DB.prepare("DELETE FROM system_state WHERE key='competitor-purge' AND value_json=?")
+        .bind(JSON.stringify(message.body.token)).run();
+    }
+    message.ack();
+    return;
+  }
   if(message.body.kind === "review-resource" || message.body.kind === "review-finalize" || message.body.kind === "review-dispatch") {
     if(message.body.kind === "review-dispatch") {
-      try {await processReviewDispatch(env,message.body.operationId);}
+      try {if(await processReviewDispatch(env,message.body.operationId)) await scheduleCompetitorPurge(env);}
       catch(error){if(isD1DailyQuotaError(error))throw error;if(await deferPubdev(message,env,error))return;throw error;}
-      await invalidatePublicCache(context,env,[MUTABLE_CACHE_TAG]);
     } else if(message.body.kind === "review-resource") {
-      try { await processReviewResource(env,message.body.operationId,message.body.packageName,message.body.resourceKind,message.body.version); }
+      try { if(await processReviewResource(env,message.body.operationId,message.body.packageName,message.body.resourceKind,message.body.version)) await scheduleCompetitorPurge(env); }
       catch(error) { if(isD1DailyQuotaError(error))throw error; if(await deferPubdev(message,env,error))return; throw error; }
-      await invalidatePublicCache(context,env,[MUTABLE_CACHE_TAG]);
     } else await materializeReviewReport(env,message.body.operationId,message.body.revision);
     message.ack();return;
   }
   if (message.body.kind === "start-operation") {
     try {
       await executeStartup(env,message.body);
-      await invalidatePublicCache(context,env,[MUTABLE_CACHE_TAG]);
+      await invalidatePublicCache(context,env,message.body.request.type === "run" ? [MUTABLE_CACHE_TAG,HISTORY_TAG] : [COMPETITORS_TAG]);
       message.ack();
     } catch (error) {
       if (isD1DailyQuotaError(error)) throw error;
@@ -97,8 +123,7 @@ async function handleQueueMessage(
   }
   if (message.body.kind === "intelligence") {
     try {
-      await processIntelligenceJob(env, message.body.jobId, message.attempts);
-      await invalidatePublicCache(context, env, [MUTABLE_CACHE_TAG]);
+      if (await processIntelligenceJob(env, message.body.jobId, message.attempts)) await scheduleCompetitorPurge(env);
       message.ack();
     } catch (error) {
       if (isD1DailyQuotaError(error)) throw error;
@@ -117,15 +142,15 @@ async function handleQueueMessage(
   }
   if (message.body.kind === "finalize-run") {
     try {
-      await finalizeRun(env, message.body.runId);
-      const completed = await env.DB.prepare("SELECT profile,status FROM runs WHERE id=?").bind(message.body.runId).first<{profile:string;status:string}>();
-      if (completed?.status === "complete") await startIntelligence(env, `run:${message.body.runId}`, message.body.runId, completed.profile === "full");
-      await invalidatePublicCache(
-        context,
-        env,
-        [MUTABLE_CACHE_TAG, runCacheTag(message.body.runId)],
-        message.body.runId,
-      );
+      const result = await finalizeRun(env, message.body.runId, message.attempts);
+      if (result.followup === "intelligence") {
+        const run = await env.DB.prepare("SELECT profile FROM runs WHERE id=?").bind(message.body.runId).first<{profile:string}>();
+        if (run?.profile === "full") await recordFullGrowth(env,message.body.runId);
+        await startIntelligence(env, `run:${message.body.runId}`, message.body.runId, run?.profile === "full");
+        await finishIntelligencePhase(env,message.body.runId);
+      }
+      if (result.pending) await env.SCAN_QUEUE.send(message.body);
+      if (result.published) await invalidatePublicCache(context,env,[MUTABLE_CACHE_TAG,HISTORY_TAG,COMPETITORS_TAG,runCacheTag(message.body.runId)],message.body.runId);
       message.ack();
     } catch (error) {
       if (isD1DailyQuotaError(error)) throw error;
@@ -147,7 +172,7 @@ async function handleQueueMessage(
         await invalidatePublicCache(
           context,
           env,
-          [MUTABLE_CACHE_TAG, runCacheTag(message.body.runId)],
+          [COMPETITORS_TAG, runCacheTag(message.body.runId)],
           message.body.runId,
         );
       }
@@ -162,7 +187,7 @@ async function handleQueueMessage(
           await invalidatePublicCache(
             context,
             env,
-            [MUTABLE_CACHE_TAG, runCacheTag(message.body.runId)],
+            [COMPETITORS_TAG, runCacheTag(message.body.runId)],
             message.body.runId,
           );
         }
@@ -263,6 +288,11 @@ export default {
       try {
         if (batch.queue === "deeplinkx-visibility-dlq") {
           try {
+            if (message.body.kind === "prune-retention" || message.body.kind === "flush-competitors") {
+              await recordDiagnostic(env,{severity:"warning",code:"maintenance-dead-letter",detail:message.body.kind});
+              message.ack();
+              continue;
+            }
             const detail = `Exhausted Queue retries after ${message.attempts} attempts.`;
             if (message.body.kind === "review-resource" || message.body.kind === "review-finalize" || message.body.kind === "review-dispatch") {
               // D1 remains the durable source; a later operation resume can redispatch.
@@ -276,7 +306,7 @@ export default {
             }
             if (message.body.kind === "intelligence") {
               await failIntelligenceJob(env, message.body.jobId, detail, true);
-              await invalidatePublicCache(context, env, [MUTABLE_CACHE_TAG]);
+              await invalidatePublicCache(context, env, [COMPETITORS_TAG]);
               message.ack();
               continue;
             }
@@ -297,7 +327,7 @@ export default {
             await invalidatePublicCache(
               context,
               env,
-              [MUTABLE_CACHE_TAG, runCacheTag(message.body.runId)],
+              [MUTABLE_CACHE_TAG, HISTORY_TAG, COMPETITORS_TAG, runCacheTag(message.body.runId)],
               message.body.runId,
             );
             message.ack();

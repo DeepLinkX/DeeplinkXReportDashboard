@@ -1,3 +1,4 @@
+import type { MarketingAnalytics } from "../shared/marketing-history.js";
 import { useEffect, useState } from "react";
 import type { MovementCounts, QueryMovement, RedefinedQuery, CatalogChange } from "../shared/movement.js";
 
@@ -182,13 +183,15 @@ export interface HistoryEventsPage {
   total_events: number;
 }
 
+export interface MarketingHistoryResponse extends HistorySummary { analytics: MarketingAnalytics; }
+
 interface ApiState<T> { data: T | null; error: string | null; loading: boolean; }
 
 export function useApi<T>(path: string | null): ApiState<T> {
-  const [state, setState] = useState<ApiState<T>>({ data: null, error: null, loading: Boolean(path) });
+  const [state, setState] = useState<ApiState<T> & { path: string | null }>({ path, data: null, error: null, loading: Boolean(path) });
   useEffect(() => {
     if (!path) {
-      setState({ data: null, error: null, loading: false });
+      setState({ path, data: null, error: null, loading: false });
       return;
     }
     const controller = new AbortController();
@@ -199,13 +202,13 @@ export function useApi<T>(path: string | null): ApiState<T> {
         if (!response.ok) throw new Error(value.error ?? `Request failed with HTTP ${response.status}.`);
         return value;
       })
-      .then((data) => setState({ data, error: null, loading: false }))
+      .then((data) => { if (!controller.signal.aborted) setState({ path, data, error: null, loading: false }); })
       .catch((error: unknown) => {
-        if ((error as Error).name !== "AbortError") setState({ data: null, error: (error as Error).message, loading: false });
+        if ((error as Error).name !== "AbortError") setState({ path, data: null, error: (error as Error).message, loading: false });
       });
     return () => controller.abort();
   }, [path]);
-  return state;
+  return state.path === path ? state : { data: null, error: null, loading: Boolean(path) };
 }
 
 export function rankText(query: Pick<QueryResult, "rank" | "status" | "exhausted" | "actual_depth" | "requested_depth">): string {

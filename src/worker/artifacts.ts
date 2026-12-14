@@ -15,28 +15,23 @@ export interface ReportArtifactInput {
   createdAt: string;
 }
 
-function splitUtf8(value: string, maximumBytes: number): string[] {
+function splitUtf8(bytes: Uint8Array, maximumBytes: number): string[] {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const chunks: string[] = [];
-  let current = "";
-  let bytes = 0;
-  for (const character of value) {
-    const size = encoder.encode(character).byteLength;
-    if (bytes + size > maximumBytes && current) {
-      chunks.push(current);
-      current = "";
-      bytes = 0;
-    }
-    current += character;
-    bytes += size;
+  for (let start = 0; start < bytes.length;) {
+    let end = Math.min(start + maximumBytes, bytes.length);
+    if (end < bytes.length) while ((bytes[end] & 0xc0) === 0x80) end--;
+    chunks.push(decoder.decode(bytes.subarray(start, end)));
+    start = end;
   }
-  if (current || !chunks.length) chunks.push(current);
   return chunks;
 }
 
 export async function storeReportArtifact(env: Env, input: ReportArtifactInput): Promise<void> {
-  const byteLength = new TextEncoder().encode(input.content).byteLength;
+  const bytes = encoder.encode(input.content);
+  const byteLength = bytes.byteLength;
   const chunked = byteLength > INLINE_LIMIT_BYTES;
-  const chunks = chunked ? splitUtf8(input.content, CHUNK_LIMIT_BYTES) : [];
+  const chunks = chunked ? splitUtf8(bytes, CHUNK_LIMIT_BYTES) : [];
   const statements = [env.DB.prepare(`INSERT INTO report_artifacts
       (id, run_id, artifact_type, filename, content_type, content, content_hash, created_at, content_storage)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -55,7 +50,10 @@ export async function storeReportArtifact(env: Env, input: ReportArtifactInput):
 export async function loadReportArtifactContent(env: Env, artifact: {
   id: string; content: string; content_hash: string; content_storage: "inline" | "chunked";
 }): Promise<string> {
-  if (artifact.content_storage !== "chunked") return artifact.content;
+  if (artifact.content_storage !== "chunked") {
+    if (await sha256Hex(artifact.content) !== artifact.content_hash) throw new Error("Stored report artifact failed hash verification.");
+    return artifact.content;
+  }
   const parts = await env.DB.prepare(
     "SELECT content FROM report_artifact_chunks WHERE artifact_id=? ORDER BY chunk_index",
   ).bind(artifact.id).all<{ content: string }>();

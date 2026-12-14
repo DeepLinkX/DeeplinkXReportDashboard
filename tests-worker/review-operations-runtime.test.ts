@@ -60,7 +60,7 @@ it('fetches only score, preserves evidence identity and treats missing downloads
  vi.spyOn(env.SCAN_QUEUE,'send').mockResolvedValue(undefined);await scheduleReviewResource(env,o.id,'op_score','metrics');await scheduleReviewResource(env,o.id,'op_score','metrics');
  const fetcher=vi.spyOn(globalThis,'fetch').mockResolvedValue(Response.json({likeCount:2,grantedPoints:150,maxPoints:160}));
  await processReviewResource(env,o.id,'op_score','metrics','');await processReviewResource(env,o.id,'op_score','metrics','');await scheduleReviewResource(env,o.id,'op_score','metrics');
- expect(fetcher).toHaveBeenCalledTimes(1);expect(String(fetcher.mock.calls[0][0])).toBe('https://pub.dev/api/packages/op_score/score');
+ expect(fetcher).toHaveBeenCalledTimes(1);expect((fetcher.mock.calls[0][0] as Request).url).toBe('https://pub.dev/api/packages/op_score/score');
  expect(await env.DB.prepare("SELECT downloads_30d,evidence_hash FROM competitor_registry WHERE package_name='op_score'").first()).toEqual({downloads_30d:null,evidence_hash:'a'.repeat(64)});
  const priority=JSON.parse((await env.DB.prepare("SELECT review_priority_json FROM competitor_registry WHERE package_name='op_score'").first<any>())!.review_priority_json);
  expect(priority).toMatchObject({status:'partial',inputs:{likes:2,downloads_30d:null},missing_inputs:['downloads_30d','published_at']});
@@ -223,4 +223,103 @@ it('amends proven completed labels in an immutable revision without repeating re
 it('refuses finalization with an unfinished membership even when the question counter is zero',async()=>{
  const o=await op('orphan-membership');await env.DB.prepare("INSERT INTO review_operation_packages(operation_id,package_name,disposition,relationship,updated_at) VALUES(?,'op_orphan','pending_review','unknown','2026')").bind(o.id).run();
  await expect(finalizeReviewOperation(env,o.id,{})).rejects.toThrow('Unfinished package disposition');
+});
+
+it("constructs requests in workerd, rejects redirects and never counts invalid configuration as an attempt",async()=>{
+ const {reviewRequest}=await import("../src/worker/review-operations.js");
+ const request=reviewRequest("https://pub.dev/api/packages/op_redirect/score","metrics");
+ expect(request.redirect).toBe("manual");
+ expect(request.headers.get("accept")).toBe("application/json");
+ const fetcher=vi.spyOn(globalThis,"fetch").mockResolvedValue(new Response(null,{status:302,headers:{location:"https://example.test/"}}));
+ vi.spyOn(env.SCAN_QUEUE,"send").mockResolvedValue(undefined);
+ for(const invalid of [false,true]){
+  const name=invalid?"op_invalid":"op_redirect";
+  await seed(name);const o=await op(name);
+  await bootstrapReviewOperation(env,o.id,{packages:[{package_name:name}]});
+  await scheduleReviewResource(env,o.id,name,"metrics");
+  if(invalid)await env.DB.prepare("UPDATE review_operation_resources SET source_url='broken' WHERE operation_id=?").bind(o.id).run();
+  await processReviewResource(env,o.id,name,"metrics","");
+  const saved=await env.DB.prepare("SELECT status,error,attempts FROM review_operation_resources WHERE operation_id=?").bind(o.id).first();
+  expect(saved).toMatchObject({status:"unavailable",error:expect.stringContaining(invalid?"configuration":"redirect"),attempts:invalid?0:1});
+ }
+ expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it("recovers a selected resource in a separate operation after queue rejection without duplicating membership",async()=>{
+ const {recoverWorkflow,workflowPage}=await import("../src/worker/workflows.js");
+ const name="op_repair";
+ await seed(name);
+ const source=await op("repair");
+ await bootstrapReviewOperation(env,source.id,{packages:[{package_name:name}]});
+ const send=vi.spyOn(env.SCAN_QUEUE,"send").mockResolvedValue(undefined);
+ await scheduleReviewResource(env,source.id,name,"metrics");
+ await env.DB.prepare("UPDATE review_operation_resources SET status='unavailable',attempts=3 WHERE operation_id=?").bind(source.id).run();
+ send.mockClear();
+ const selection={type:"resource",id:source.id,package_name:name,kind:"metrics",version:""};
+ let page=await workflowPage(env,"resources",0);
+ while(page.next_cursor!==null)page=await workflowPage(env,"resources",page.next_cursor);
+ expect(page.items).toContainEqual(expect.objectContaining({operation_id:source.id,package_name:name}));
+ expect(await recoverWorkflow(env,selection,"preview")).toMatchObject({eligible:true,dry_run:true});
+ expect(send).not.toHaveBeenCalled();
+ send.mockRejectedValueOnce(new Error("queue unavailable"));
+ const apply={...selection,dry_run:false};
+ await expect(recoverWorkflow(env,apply,"selected")).rejects.toThrow("queue unavailable");
+ const result=await recoverWorkflow(env,apply,"selected") as any;
+ expect(result.recovery_id).toBeTruthy();
+ expect(result.recovery_id).not.toBe(source.id);
+ expect(await recoverWorkflow(env,apply,"selected")).toEqual(result);
+ expect(await recoverWorkflow(env,apply,"other")).toMatchObject({eligible:false});
+ expect(send).toHaveBeenCalledTimes(2);
+ expect((await reviewOperationStatus(env,result.recovery_id) as any).counters).toMatchObject({packages:1,pending_resources:1});
+ expect(await env.DB.prepare("SELECT status,attempts FROM review_operation_resources WHERE operation_id=?").bind(source.id).first())
+   .toEqual({status:"unavailable",attempts:3});
+});
+
+it("retains only safe retry reasons and respects the stored retry deadline on replay",async()=>{
+ const name="op_network";
+ await seed(name);
+ const source=await op("network");
+ await bootstrapReviewOperation(env,source.id,{packages:[{package_name:name}]});
+ vi.spyOn(env.SCAN_QUEUE,"send").mockResolvedValue(undefined);
+ await scheduleReviewResource(env,source.id,name,"metrics");
+ const fetcher=vi.spyOn(globalThis,"fetch").mockRejectedValue(new Error("private details"));
+ for(let i=0;i<2;i++)await expect(processReviewResource(env,source.id,name,"metrics","")).rejects.toMatchObject({delaySeconds:expect.any(Number)});
+ expect(fetcher).toHaveBeenCalledTimes(1);
+ expect(await env.DB.prepare("SELECT error,attempts,status FROM review_operation_resources WHERE operation_id=?").bind(source.id).first())
+   .toEqual({error:"Retry: network failure",attempts:1,status:"pending"});
+});
+
+it("shares a frozen snapshot across repairs and validates it before leasing any questions",async()=>{
+ const {recoverReviewResource}=await import("../src/worker/review-operations.js");
+ vi.spyOn(env.SCAN_QUEUE,"send").mockResolvedValue(undefined);
+ const ids:string[]=[];
+ for(const name of ["op_shared_first","op_shared_second"]){
+  await seed(name,adjacent,false);
+  const id=await recoverReviewResource(env,{package_name:name,kind:"metrics",version:"",relationship:"adjacent"});
+  ids.push(id);
+  expect((await reviewOperationStatus(env,id) as any).counters.packages).toBe(1);
+  await expect(bootstrapReviewOperation(env,id,{packages:[{package_name:"other"}]})).rejects.toThrow("outside frozen");
+ }
+ const refs=await env.DB.prepare("SELECT inventory_json FROM review_operations WHERE id IN (?,?)").bind(...ids).all<{inventory_json:string}>();
+ expect(refs.results).toHaveLength(2);
+ expect(refs.results[0].inventory_json).toBe(refs.results[1].inventory_json);
+ expect(refs.results[0].inventory_json.length).toBeLessThan(256);
+ const key="review-inventory:"+JSON.parse(refs.results[0].inventory_json).inventory_ref;
+ const content=await env.DB.prepare("SELECT value_json FROM system_state WHERE key=?").bind(key).first<string>("value_json");
+ expect(JSON.parse(content!).capabilities).toEqual(catalog.capabilities);
+ const body={reviewer:"fixture",include_inventory:true};
+ const shared=await claimReviewPacket(env,ids[0],"first",body) as any;
+ const inline=await claimReviewPacket(env,(await op("inline_inventory")).id,"other",body) as any;
+ expect(shared.inventory).toEqual(inline.inventory);
+ await env.DB.prepare("INSERT INTO review_operation_questions(operation_id,package_name,question_key,lane,question) VALUES(?,'op_shared_second','q','test','question')").bind(ids[1]).run();
+ try {
+  await env.DB.prepare("UPDATE system_state SET value_json='{}' WHERE key=?").bind(key).run();
+  await expect(claimReviewPacket(env,ids[1],"second",body)).rejects.toThrow("missing or corrupt");
+  expect(await env.DB.prepare("SELECT status FROM review_operation_questions WHERE operation_id=?").bind(ids[1]).first("status")).toBe("pending");
+ } finally {
+  await env.DB.prepare("UPDATE system_state SET value_json=? WHERE key=?").bind(content,key).run();
+ }
+ await bootstrapReviewOperation(env,ids[0],{inventory:{product_commit:catalog.source_commit,verified_shared_apis:[{api:"fixture"}]},packages:[{package_name:"op_shared_first"}]});
+ expect((await claimReviewPacket(env,ids[0],"extended",body) as any).inventory.verified_shared_apis).toEqual([{api:"fixture"}]);
+ expect((await claimReviewPacket(env,ids[1],"second",body) as any).inventory).toEqual(inline.inventory);
 });

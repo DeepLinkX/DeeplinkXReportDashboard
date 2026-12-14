@@ -51,3 +51,15 @@ describe("report artifact storage", () => {
     expect(await loadReportArtifactContent(env, row!)).toBe(content);
   });
 });
+
+it.each([1_499_999,1_500_000,1_500_001])('preserves byte threshold %i',async(size)=>{
+ const content='x'.repeat(size);const id="boundary-json";
+ await storeReportArtifact(env,{id,runId:'artifact-test-run',type:'json',filename:`${id}.json`,contentType:'application/json',content,contentHash:await sha256Hex(content),createdAt:'2026-11-08'});
+ const row=await env.DB.prepare('SELECT * FROM report_artifacts WHERE run_id=? AND artifact_type=\'json\'').bind('artifact-test-run').first<any>();
+ expect(row.content_storage).toBe(size>1_500_000?'chunked':'inline');expect(await loadReportArtifactContent(env,row)).toBe(content);
+});
+it.each(['é','終','😀','\ufeff'])('preserves UTF-8 boundaries and BOM for %s',async(character)=>{
+ const content='x'.repeat(255999)+character+'x'.repeat(1250000);
+ await storeReportArtifact(env,{id:'unicode',runId:'artifact-test-run',type:'csv',filename:'unicode.csv',contentType:'text/csv',content,contentHash:await sha256Hex(content),createdAt:'2026-11-08'});
+ const row=await env.DB.prepare("SELECT * FROM report_artifacts WHERE run_id='artifact-test-run' AND artifact_type='csv'").first<any>();expect(await loadReportArtifactContent(env,row)).toBe(content);
+});

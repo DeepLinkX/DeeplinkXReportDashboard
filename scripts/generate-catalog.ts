@@ -137,7 +137,7 @@ function docTitle(text: string, filename: string): string {
 
 async function readDocs(repositoryRoot: string): Promise<ProductDoc[]> {
   const docsRoot = path.join(repositoryRoot, "doc", "apps");
-  const files = await markdownFiles(docsRoot);
+  const files = (await markdownFiles(docsRoot)).filter(file => file !== path.join(docsRoot, "README.md"));
   return Promise.all(files.map(async (filename) => {
     const text = await fs.readFile(filename, "utf8");
     let section = "";

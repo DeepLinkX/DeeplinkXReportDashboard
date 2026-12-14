@@ -91,3 +91,9 @@ describe("public API cache invalidation", () => {
     expect(outcome).toEqual({ success: false, detail: "unavailable" });
   });
 });
+
+it('canonicalizes marketing history with a separate Full default and isolated ranges',()=>{
+ expect(canonical('/api/v1/history/marketing?profile=full&utm_source=x')?.url).toBe('https://visibility.example/api/v1/history/marketing');
+ expect(canonical('/api/v1/history/marketing?profile=pulse&to=2026-11-08&from=2026-07-01')?.url).toBe('https://visibility.example/api/v1/history/marketing?profile=pulse&from=2026-07-01&to=2026-11-08');
+ expect(canonical('/api/v1/history/marketing?from=2026-01-01')?.url).not.toBe(canonical('/api/v1/history/marketing?from=2026-02-01')?.url);
+});

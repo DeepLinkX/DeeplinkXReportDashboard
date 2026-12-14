@@ -132,7 +132,7 @@ describe("durable competitor priority",()=>{
     const preview=await handleUncachedApi(request({as_of:date,dry_run:true}),testEnv,invalidate);
     expect(preview.status).toBe(200);expect(preview.headers.get("cache-control")).toBe("no-store");expect(invalidate).not.toHaveBeenCalled();
     expect((await handleUncachedApi(request({as_of:date}),testEnv,invalidate)).status).toBe(200);
-    expect(invalidate).toHaveBeenCalledWith(["visibility:mutable"]);
+    expect(invalidate).toHaveBeenCalledWith(["visibility:competitors"]);
     const prepare=vi.spyOn(env.DB,"prepare").mockImplementation(()=>{throw new Error("D1 free tier daily row write limit exceeded");});
     const quota=await handleUncachedApi(request({}),testEnv,invalidate);
     expect(quota.status).toBe(503);expect(quota.headers.get("cache-control")).toBe("no-store");expect(Number(quota.headers.get("retry-after"))).toBeGreaterThan(0);

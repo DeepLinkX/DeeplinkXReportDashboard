@@ -139,7 +139,7 @@ describe("history request and dashboard state", () => {
 
   it("calculates presets relative to the latest snapshot and preserves custom ranges", () => {
     const defaults = parseHistoryView(new URLSearchParams());
-    expect(defaults).toMatchObject({ profile: "pulse", range: "all" });
+    expect(defaults).toMatchObject({ profile: "full", range: "all" });
     expect(parseHistoryView(new URLSearchParams("profile=full&range=custom&from=2026-07-01&to=2026-08-27"))).toEqual({ profile: "full", range: "custom", from: "2026-07-01", to: "2026-08-27" });
     expect(selectedDateRange({ ...defaults, range: "30d" }, "2026-08-27")).toEqual({ from: "2026-07-29", to: "2026-08-27", error: null });
     expect(selectedDateRange({ profile: "pulse", range: "custom", from: "2026-07-01", to: "2026-08-27" }, "2026-08-27")).toEqual({ from: "2026-07-01", to: "2026-08-27", error: null });

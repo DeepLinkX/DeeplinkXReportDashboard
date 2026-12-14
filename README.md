@@ -15,10 +15,10 @@ This is a standalone maintainer project. It owns the Worker, dashboard, schema-v
 
 | Profile | Schedule (UTC) | Depth | Selection | Purpose |
 | --- | --- | ---: | --- | --- |
-| `pulse` | Monday at 06:00 | Top 10 (one page) | Fixed 48 compact terms, 10 structured expressions, and the four-query matrix for six hero apps plus newly added providers | Fast weekly release visibility pulse |
+| `pulse` | Sunday at 06:00 | Top 10 (one page) | Fixed 48 compact terms, 10 structured expressions, and the four-query matrix for six hero apps | Fast weekly release visibility pulse |
 | `full` | First day of each month at 00:00 | Top 100 (up to ten pages or result exhaustion) | Complete app, store, action, and navigation catalog | Broad monthly portfolio audit |
 
-A scheduled pulse is skipped when a full audit is active or already completed on the same UTC date. Cron only creates an idempotent run and enqueues work. A single Queue consumer scans one query at a time, checkpoints every page, honors `Retry-After`, and retries transient failures with bounded exponential backoff and jitter. Permanently failed search messages go to the dead-letter queue and make the run incomplete; they are never converted into false “not found” results.
+A scheduled pulse is skipped when a full audit is active or already completed on the same UTC date. Cron only creates an idempotent run and enqueues work. A single Queue consumer scans one query at a time, validates package entries and rejects duplicate pages before checkpointing, honors `Retry-After`, and retries transient failures with bounded exponential backoff and jitter. Permanently failed search messages go to the dead-letter queue and make the run incomplete; they are never converted into false “not found” results.
 
 After a full scan completes, the same Queue enriches every raw competitor candidate one package at a time from pub.dev metadata and bounded published README evidence. Dispatches use resumable batches of 100; candidates are not excluded by a global frequency cutoff. The raw report and its immutable exports materialize without waiting for this derived work. A permanent metadata failure leaves that package classified as `unknown` and marks competitor classification partial; pending or failed classification never turns a complete search scan into an incomplete one.
 
@@ -70,14 +70,21 @@ Pulse and full series remain separate. Comparisons require the same profile and 
 
 ## Historical analytics
 
-The dashboard's [History page](https://deeplinkx-visibility.parham-dev.workers.dev/history?profile=pulse&range=all) is the canonical view of changes over time. It defaults to the weekly `pulse` profile and all available history. The selected profile and range stay in the URL so a filtered view can be shared directly.
+The dashboard's [History page](https://deeplinkx-visibility.parham-dev.workers.dev/history?profile=full&range=all) is the canonical view of changes over time. It defaults to the broader `full` top-100 profile and all available history. The selected profile and range stay in the URL so a filtered view can be shared directly.
 
 Available ranges are rolling 30 days, rolling 90 days, one year, all history, and an inclusive custom UTC start/end range. Rolling presets are calculated from the latest available package snapshot rather than the viewer's local date. Pulse/top-10 and full/top-100 histories are never mixed.
 
-The page provides two complementary views:
+The page labels the selected UTC range separately from the available compatible report dates. Ranges containing the same reports produce the same comparison. Incomplete runs in the selected range are called out above the comparison; selecting a later end date does not complete those runs. Package metrics use the selected dates across all profiles, so their coverage may extend beyond the selected profile's rank reports.
 
-- net movement compares the first and last compatible reports in the selected range;
-- the adjacent timeline shows every compatible dated transition, with release version and catalog-change annotations.
+The marketer view leads with historical activity across **every compatible adjacent transition**, not just the endpoints. Headline counts are distinct stable keyword IDs per outcome; a keyword can appear in several cards. Each card also shows repeated event counts. Improved/declined cards sum numeric positions gained/lost. Visibility gains/losses do not receive invented numeric rank deltas. The first-to-last comparison remains below the performance table and is explicitly an endpoint comparison.
+
+The five cards show keywords improved, declined, became visible, experienced visibility loss, and newly tracked after the comparison baseline. A keyword introduced already ranked contributes to tracking growth and current coverage, not an invented rank gain. First tracking uses earlier saved profile history through the selected end date; removed and reintroduced keywords are tracking resumptions, not new keywords. Both report endpoints must be in the selected range for a movement or catalog transition to count. One report provides inventory, but the activity cards say “Not enough comparisons.”
+
+Confirmed recovery requires a prior ranking, proven loss, and reappearance within an uninterrupted compatible tracking segment. Definition changes, missing tracking and unusable observations break that continuity. Other returning observations have uncertain prior context. Removed keywords remain visible as “Tracking stopped”; their last recorded rank is not presented as current. First/latest rank and per-keyword net change refer to the latest compatible tracking segment. Earlier segments remain in the evidence table.
+
+Visibility charts use dated observations and show top-1/3/10 percentages (and top-100 for Full), with a separate tracked-count chart and count/denominator tables. The chart-only stable-cohort toggle includes unchanged definitions present in every selected report. Package metrics remain separate. Table search, area/lane/fit/outcome filters, sorting, action presets and CSV downloads do not change the profile/date headline totals. CSV includes all filtered rows, not just the current 50-row page, and never replaces permanent report exports.
+
+For a marketing review: select Full and the reporting dates, review historical activity, inspect coverage growth versus the stable cohort, then work through Lost visibility now, Recent declines, Near top 3, Near top 10 (Full only), and Protect visibility. Open a keyword to inspect dated rank and event evidence before deciding what to change. These are review priorities from observed ranks, not demand or conversion estimates.
 
 Movement terms have exact meanings:
 
@@ -88,12 +95,15 @@ Movement terms have exact meanings:
 - `withheld`: the observations cannot establish a comparable result, including an incomplete query or a later scan too shallow to prove disappearance;
 - `unchanged` and `not visible`: the stable query stayed at the same numeric rank or remained absent at both compatible endpoints.
 
+Skipped scheduled runs have reason `skipped` and appear as informational coverage, not failed scans. Creating/queued/running/finalizing observations have reason `pending`; genuine unfinished failures retain `incomplete`. These are additive exclusion-reason enum values; existing response fields and legacy endpoint defaults remain unchanged. The November 1 skipped Pulse observation reflects a Full audit being active/completed, not an incomplete Pulse search.
+
 Incomplete runs and July 1's `legacy-mixed` observations remain visible in the archive but are excluded from rank movement. When more than one complete report exists for one UTC date, the dashboard selects one canonical observation and prefers live/non-migration evidence over a migrated duplicate. Added, retired, and definition-changed queries remain catalog events rather than rank movement.
 
 Package metrics are independent of the selected rank profile and are canonicalized to one observation per UTC date. Rolling 30-day downloads, likes, and pub points use separate scales and separate charts. Missing observations remain visible gaps; the dashboard never interpolates them. “Rolling 30-day downloads” is the pub.dev snapshot label and is not cumulative downloads, traffic, conversions, or demand.
 
-Public historical interfaces use five-minute Workers Cache entries and tag-based invalidation whenever a report is materialized:
+Public historical interfaces use five-minute Workers Cache entries and tag-based invalidation whenever a report is materialized. Marketing/summary/event responses require browser revalidation (`max-age=0, must-revalidate`) while retaining the existing edge policy. Marketing cache keys contain only profile/from/to; omitted profile and `full` share a key. History response and event cursors are cleared when the view changes, and superseded responses are ignored:
 
+- `GET /api/v1/history/marketing?profile=full|pulse&from=YYYY-MM-DD&to=YYYY-MM-DD` defaults to Full and returns historical unique/event metrics, tracking changes, both cohort series, keyword summaries and dated evidence, endpoint comparison, and classified coverage. It loads only saved report observations and never starts scans or enrichment.
 - `GET /api/v1/history/summary?profile=pulse|full&from=YYYY-MM-DD&to=YYYY-MM-DD` returns first-to-last movement, query-level results, catalog changes, adjacent transition summaries, and excluded-run reasons;
 - `GET /api/v1/history/events` returns cursor-paginated adjacent-snapshot events and accepts an outcome filter and a maximum page size of 250;
 - `GET /api/v1/stats?canonical=1&from=YYYY-MM-DD&to=YYYY-MM-DD` returns one package snapshot per UTC date, preferring non-migration evidence.
@@ -108,11 +118,12 @@ Cache keys contain only validated parameters that affect a response, in a fixed 
 | Response class | Examples | Browser policy | Edge policy |
 | --- | --- | --- | --- |
 | Live | Overview summary, run list, active run detail/results | 30 seconds | 30 seconds |
-| Mutable history and derived views | Package statistics, history summary/events, query history, competitor classification, legacy index | 60 seconds | 5 minutes plus 60-second stale-while-revalidate |
+| Historical analytics | Marketing history, history summary/events | Revalidate | 5 minutes plus 60-second stale-while-revalidate |
+| Mutable history and derived views | Package statistics, query history, competitor classification, legacy index | 60 seconds | 5 minutes plus 60-second stale-while-revalidate |
 | Immutable | Materialized run data, recommendations, compatible comparisons, legacy documents, exports | One year, immutable | One year, immutable |
 | Uncached | Health, admin, non-GET, incomplete/error responses | `no-store` | `no-store` |
 
-Mutable responses carry the `visibility:mutable` cache tag. Active run responses also carry a run-specific tag. Run creation, finalization, dead-letter transitions, catalog activation, legacy import, and retention-state changes purge the affected tags through the `PublicAPI` entrypoint. A purge failure is written to private diagnostics and never rolls back durable report data; the bounded TTL remains the fallback. Cross-version caching is disabled, so every deployment starts with a cold API cache.
+Overview and live runs use `visibility:mutable`. History, competitors, the directory, classifications, individual packages and active runs have separate tags. Publication invalidates the affected report and derived views. Review imports target the directory, classifications and reviewed packages. Background competitor updates share a delayed purge scheduled for 60 seconds later on the existing Queue. A stale marker can be replaced after five minutes. Directory statistics are reusable within one isolate for up to 60 seconds, keyed by the shared revision. Purge failures leave durable data intact, with at most one private failure diagnostic per minute and bounded cache TTLs as fallback. Every deployment starts with a cold API cache.
 
 To inspect caching without credentials or starting an audit, request the same canonical endpoint twice and inspect `Cf-Cache-Status`:
 
@@ -135,19 +146,13 @@ Recommendations are deterministic evidence classes:
 
 Public history is permanent. The service never automatically deletes visible reports, normalized ranks, charts, compatible comparisons, package statistics, aggregates, recommendations, exports, or migrated legacy sources.
 
-Only internal, reproducible inputs expire:
+The guard reads D1 query metadata (`size_after`) against `D1_CAPACITY_BYTES` (524,288,000 bytes). Full-run admission includes the last positive measured increase between full-run startup and post-publication processing. With no sample, admission uses measured bytes alone. A missing or invalid measurement retains the last known ratio and pauses new full runs and raw captures. Inspect the protected workflow health report for measurement time, bytes and the growth sample.
 
-- routine raw HTTP bodies: 90 days;
-- completed checkpoints and diagnostics: 30 days;
-- abandoned working data: 90 days;
-- legacy source documents: permanent.
+- At 70% measured usage, queue bounded cleanup of expired raw HTTP bodies (90 days) and diagnostics (30 days).
+- At 85% measured usage, suspend new raw HTTP captures. Each raw capture checks current size so a long run can cross this threshold safely.
+- At 90% measured or projected usage, pause full audits. Pulse still uses its own depth and schedule.
 
-Reports and exports must be materialized and verified before their raw inputs are eligible for pruning. Storage safeguards use the configured D1 capacity:
-
-- at 70%, prune expired internal artifacts;
-- at 85%, stop retaining new raw bodies and record a private warning;
-- at 90%, pause full audits and record a private warning;
-- never prune public history automatically.
+Cleanup processes up to 100 raw rows from one run and 100 diagnostics per delivery. Raw rows require a complete, materialized report and successful SHA-256 verification of all three exports. Unassociated raw data, incomplete runs, missing or corrupt exports, checkpoints, review evidence and public history stay intact. Cleanup saves the cursor and deletions in one D1 batch, tracks logical bytes removed and measures the database again at completion. Logical deletion may leave allocated database pages available for reuse. Compare measured bytes and growth after cleanup before considering external object storage. No R2 binding is required.
 
 ## Maintainer operations
 
@@ -160,22 +165,45 @@ npm ci
 npm run types
 npm run typecheck
 npm test
+npm run test:python
 npm run build
-npm run db:migrate:remote
-npm run deploy
+git diff --check
 ```
 
-`npm run build` performs a Vite production build and Wrangler dry run. The Worker deploy includes Static Assets, public/private APIs, Queue handlers, and the two Cron triggers. Do not enable or change schedules until production migration and a manual pulse reconcile successfully.
+Use Node.js 22.12 or later. The verification workflow uses Node.js 24, placeholder local bindings, pinned dependencies and the Worker's 2026-08-27 compatibility date. It checks generated types for drift and runs a Vite build and Wrangler dry run. It has no deployment step. `npm run types` also normalizes whitespace in the generated declarations.
+
+For an authorized release, verify an external backup, review pending migrations and available quota, then run `npm run db:migrate:remote` before `npm run deploy`. Migration `0011_raw_snapshot_lookup.sql` indexes successful package snapshot lookups while excluding search pages. Migration `0012_review_resource_identity.sql` indexes package, kind and version so recovery can find related operations without reading the entire resource table. Both indexes are additive. Deployment records the source commit and marks local changes in the version message. Save the printed Worker version ID. Verify health, report hashes, catalog, capacity and Queue progress. A code-only release starts no manual audit, backfill or repair. Preserve both existing Cron expressions (`0 6 * * 1` and `0 0 1 * *`).
+
+### Inspect and recover workflows
+
+Set `DEEPLINKX_VISIBILITY_ADMIN_TOKEN` in the shell from the maintainer secret store. The CLI targets the canonical Worker. `GET /api/v1/admin/workflows` reports recent runs, classification gaps, unfinished intelligence and reviews, cooldowns, resource outcomes, decision counts by state and storage maintenance. Lists use up to 100 rows per page. Pass the returned `next_cursor` to `--after` until null.
+
+```bash
+npm run workflows -- health
+npm run workflows -- health --list decisions
+npm run workflows -- health --list jobs
+npm run workflows -- health --list resources --after 0
+npm run workflows -- job JOB_ID --dry-run
+npm run workflows -- review REVIEW_ID --dry-run
+npm run workflows -- resource REVIEW_ID --package PACKAGE --kind metrics --dry-run
+npm run workflows -- resource REVIEW_ID --package PACKAGE --kind changelog --version VERSION --dry-run
+```
+
+`POST /api/v1/admin/workflows/recover` requires authorization and an idempotency key. The body selects a single `type` and `id`, with `package_name`, `kind` and `version` for a resource (empty version for metrics). Preview is the default. After checking eligibility and obtaining authorization, replace `--dry-run` with `--apply --key UNIQUE_KEY`. Reuse that key and exact selection after an uncertain response. Inspect the returned operation and its progress before proceeding.
+
+A job or review dispatcher needs 24 hours without progress. Human questions alone do not qualify. Review operations stopped on quota retain their explicit resume procedure. A selected unavailable resource is repaired separately, preserving its original outcome. Shared cooldowns, confirmed noise, active duplicate work, recent metric observations and obsolete versions can prevent recovery. Decision lists show active policies from a previous product commit for human re-evaluation. Listing and previewing never reclassify packages or launch audits.
+
+Each new resource repair freezes one package. Repairs, routine metrics and observed updates share the capability inventory for the same catalog and product commit. Preserve all `review-inventory:<sha256>` records in `system_state` during backup and restore. The Worker checks the content hash and product identity before using a referenced inventory. A missing or corrupt snapshot blocks use of its capabilities. Restore the exact snapshot from a verified backup before retrying. An operation-specific inventory extension remains local to that operation. Older inline inventories remain readable.
 
 ### Restore and move a D1 snapshot without a second full export
 
-For the September 22 recovery snapshot, use the existing external `pre-policy-backup.sql`; do not make another full export just to replay it. Keep the backup, migrated SQLite file, manifests, chunks, progress files, and temporary credentials outside this repository. `scripts/prepare-d1-backup.py prepare` imports the SQL locally, applies migrations absent from that snapshot, chunks oversized immutable report artifacts while preserving their original hashes, and checks SQLite and foreign-key integrity. `verify` repeats the integrity and artifact-hash checks. `chunks` creates deterministic, individually hashed batches for a fresh D1. It refuses output inside a Git checkout and never replaces an existing database or non-empty chunk directory.
+For the September 22 recovery snapshot, use the existing external `pre-policy-backup.sql`; do not make another full export just to replay it. Keep the backup, migrated SQLite file, manifests, chunks, progress files, and temporary credentials outside this repository. `scripts/prepare-d1-backup.py prepare` imports the SQL locally, applies migrations absent from that snapshot, chunks oversized immutable report artifacts while preserving their original hashes, and checks SQLite and foreign-key integrity. `verify` repeats the integrity and artifact-hash checks and exits with a nonzero status on failure. Preparation, verification and chunk export also check shared review inventory references, review chunk order and individual chunk hashes. `chunks` creates deterministic, individually hashed batches for a fresh D1. It refuses output inside a Git checkout and never replaces an existing database or non-empty chunk directory.
 
 Run `python3 scripts/test_prepare_d1_backup.py` to exercise UTF-8 splitting, foreign-key ordering, deterministic chunk hashes, artifact integrity detection, and repository-path protection before preparing a snapshot.
 
-The temporary protected importer writes only to the explicitly configured staging D1. It accepts an allowlist of tables, validates each payload hash, writes a receipt in the same D1 batch as its rows, and makes uncertain-response retries idempotent. Resume with the same manifest and progress file; the importer checks its receipt if a response was saved before the local checkpoint. Import chunks run sequentially and stop on Cloudflare's quota-exhausted response, preserving the checkpoint for the next UTC reset. D1 quotas are account-wide: creating another database does not reset daily read/write quotas. Check live usage before starting and do not retry a quota-deferred chunk until its recorded reset time.
+**Do not use the checked-in importer binding for a restore.** It names the canonical production database. Use a separate importer configuration pointing at a fresh staging D1 and verify the destination UUID before deploying the temporary importer. Apply the current migrations there first. The allowlist includes review policies, operations, membership, questions, resources, review receipts, events and artifacts. It accepts an allowlist of tables, validates each payload hash, writes a receipt in the same D1 batch as its rows, and makes uncertain-response retries idempotent. Resume with the same manifest and progress file; the importer checks its receipt if a response was saved before the local checkpoint. Import chunks run sequentially and stop on Cloudflare's quota-exhausted response, preserving the checkpoint for the next UTC reset. D1 quotas are account-wide: creating another database does not reset daily read/write quotas. Check live usage before starting and do not retry a quota-deferred chunk until its recorded reset time.
 
-Do not change the production Worker binding until the staging database passes row-count reconciliation, SQLite-to-D1 artifact hash checks, migration checks, and API smoke tests. During cutover, update only the D1 binding and retain the Worker, database history, queues, schedule, public URL, and cron expressions. Keep the previous D1 available for rollback until the new binding passes production health and report-history checks. Never import operational receipt rows from the source snapshot; they are generated for the destination's resumable import.
+Do not change the production Worker binding until the staging database passes row-count reconciliation, SQLite-to-D1 artifact hash checks, migration checks, and API smoke tests. During cutover, update only the D1 binding and retain the Worker, database history, queues, schedule, public URL, and cron expressions. Keep the previous D1 available for rollback until the new binding passes production health and report-history checks. Exclude source `backup_import_receipts` from the transfer. The destination generates these independently. Preserve `review_operation_receipts` with the original review history.
 
 Reports larger than 1.5 MB are stored as ordered 256 KB UTF-8 chunks. API exports reconstruct the original content and verify its stored SHA-256 before returning it, so public filenames, content types, and immutable hashes remain stable. The 2 MB D1 value limit applies to individual values; chunking allows the existing larger report exports to remain available.
 
@@ -311,7 +339,7 @@ Weekly and monthly cron events first enqueue a `start-operation` intent containi
 
 `GET /api/v1/operations/:operation_id` and `/operations/:operation_id` show a sanitized startup status without exposing request keys, payloads or internal errors. Status responses use `Cache-Control: no-store` and bypass Workers Caching. If quota prevented the first D1 write, the operation endpoint honestly returns `404` until its first database checkpoint exists; a missing status record alone does not establish absence from Queue. Keep the accepted response and operation ID. The dashboard does not poll continuously. `started` means initialization finished, not that the report or competitor enrichment is complete; follow the report link for progress.
 
-Startup records and report-initialization cursors use namespaced `startup:` and `run-init:` entries in the existing `system_state` table. They are retained for idempotency and recovery, included in storage estimates, and require no schema migration. Initialization fills only missing query rows, reuses the run's selected catalog and successful package-snapshot resources, and checkpoints each dispatch batch. Replayed deliveries skip completed evidence. Original requested dates and existing profile/date conflict rules remain authoritative across resets; catalog selection is recorded when creation actually becomes possible. A startup that exhausts non-quota retries is recorded as failed for maintainer review.
+Startup records and report-initialization cursors use namespaced `startup:` and `run-init:` entries in the existing `system_state` table. They are retained for idempotency and recovery, covered by the D1 size measurement, and require no schema migration. Initialization fills only missing query rows, reuses the run's selected catalog and successful package-snapshot resources, and checkpoints each dispatch batch. Replayed deliveries skip completed evidence. Original requested dates and existing profile/date conflict rules remain authoritative across resets; catalog selection is recorded when creation actually becomes possible. A startup that exhausts non-quota retries is recorded as failed for maintainer review.
 
 No additional schedule, recurring LLM call, paid-plan change, or assistant automation is required for future queued report processing to resume. This is recovery for resettable D1 quotas and temporary upstream delays; capacity limits and permanent errors still need intervention. A Cloudflare Queue outage that prevents initial acceptance is reported explicitly rather than promising automatic recovery.
 
@@ -319,15 +347,20 @@ No additional schedule, recurring LLM call, paid-plan change, or assistant autom
 
 1. Inspect Worker logs and the private `diagnostic_events` rows without copying credentials or raw responses into an issue.
 2. Confirm whether the dead letter represents a scan query, competitor metadata enrichment, or report finalization. Dead scan queries remain failed and the report remains incomplete. Dead competitor enrichment becomes an explicit `unknown` row and partial classification. A finalizer failure can be resumed after its cause is corrected.
-3. Fix and deploy the underlying bounded failure, then call the protected maintenance endpoint to resume eligible finalizers:
+3. Finalization uses durable `finalize:<runId>` checkpoints in `system_state`. Preparation, each export's generation and hash validation, publication, and routine follow-ups run as separate queue phases. Large exports use UTF-8-safe chunks. Existing exports are validated and preserved; conflicts block publication instead of overwriting history. Frozen JSON publication fields match the published run. Quota waits retain the phase and normal retry handling.
+
+   After deploying a verified fix, recover one fully successful saved scan with the protected, targeted endpoint:
 
    ```bash
-   curl --fail-with-body \
-     -X POST \
+   curl --fail-with-body -X POST \
      -H "Authorization: Bearer ${DEEPLINKX_VISIBILITY_ADMIN_TOKEN}" \
-     -H "Idempotency-Key: maintenance-YYYY-MM-DD" \
-     https://deeplinkx-visibility.parham-dev.workers.dev/api/v1/admin/maintenance
+     -H "Idempotency-Key: finalize-RUN_ID" \
+     https://deeplinkx-visibility.parham-dev.workers.dev/api/v1/admin/runs/RUN_ID/finalize
    ```
+
+   The empty-body request requires all query observations to be complete. It returns `202` only after Queue accepts work, including when an earlier attempt left the run marked finalizing. Retry failed dispatch with the same key. Already published successful runs return `200` without writes; ineligible or integrity-blocked runs return `409`. This durable publication-only mode schedules no search, enrichment, or discovery jobs and performs no retention cleanup. Existing unrelated queued jobs are unaffected. Ordinary reports retain classification and intelligence in separate post-publication phases.
+
+   Follow the run through `GET /api/v1/runs/RUN_ID` and its three exports. Verify saved query/snapshot fingerprints and original export hashes, JSON/database publication fields, history membership, and `finalization-start`/`finalization-complete` logs before recovering another run. Stop on an integrity conflict or CPU/dead-letter failure. Do not manually mark a report complete. The broader maintenance endpoint still performs retention and resumes eligible finalizers; do not use it for targeted publication recovery.
 
 4. If a scan query permanently failed, create a new manual run with a new idempotency key after the cause is fixed. Do not edit an immutable public report to pretend the failed observation completed.
 5. Verify the replacement run, exports, and public dashboard before any manual cleanup. Never purge permanent report history.
@@ -345,7 +378,7 @@ Migrated July full reports preserve DeeplinkX ranks but not the other packages r
 
 ## Competitor directory and capability coverage
 
-`/competitors` is a persistent directory independent of individual reports. The schema-v3 catalog now also carries a `capabilities` inventory: public API, app/store, source file, documentation, native platform declarations, action aliases, documentation warnings, and contributing query IDs. The current committed product baseline produces 166 actions and 642 full queries; pulse remains 82. These are snapshot counts, not hard-coded provider coverage rules.
+`/competitors` is a persistent directory independent of individual reports. The schema-v3 catalog now also carries a `capabilities` inventory: public API, app/store, source file, documentation, native platform declarations, action aliases, documentation warnings, and contributing query IDs. The committed product baseline [9018ee5](https://github.com/DeepLinkX/DeeplinkX/tree/9018ee5ad0cf25a7fe4386410df3eef3d40469db) (2.0.1) produces 185 actions, 719 full queries and 82 pulse queries in `clean-room-v1-a93ec0d67ccb2acd`. The 642 previous full definitions remain compatible. The overview flags version differences using the published and repository versions at capture. These are snapshot counts, not hard-coded provider coverage rules.
 
 The inventory reads public provider declarations from an explicit clean product checkout. Every public action must have a mapped vocabulary and at least one query. Unsupported/new actions fail generation. Documentation mismatches are recorded instead of inventing APIs. `Available Actions`, `Usage`, and `Basic Usage` sections contribute action wording; platform/configuration headings do not. Short and verb-based queries run in full/top-100; they do not inflate pulse/top-10. The 1,500 full limit is enforced in both catalog validation and Worker configuration.
 
@@ -417,7 +450,7 @@ If retaining output or checkpoints, keep them outside the repository. `--after` 
 
 `GET /api/v1/competitors?sort=priority&order=desc` sorts the full filtered registry before pagination; ascending also works. Missing scores sort last, with package-name tie-breaking. The existing default remains descending downloads, and `sort=score` still means normalized pub points. Directory/detail responses add `review_priority_score` and `review_priority`, including component points, input values, missing inputs, calculation version/date, and individual source-observation timestamps. Missing inputs contribute no points and mark the result partial without redistributing weights; all inputs missing yields an unavailable score. Stale observations remain labeled and do not apply an extra penalty.
 
-Migration `0004_competitor_intelligence.sql` adds the registry, permanent metric observations/discoveries/reviews, and durable background jobs. Public evidence is permanent. Raw pub.dev bodies follow the existing 90-day internal retention policy; they are never committed. Storage estimates include the new tables, and batch dispatch checks storage safeguards.
+Migration `0004_competitor_intelligence.sql` adds the registry, permanent metric observations/discoveries/reviews, and durable background jobs. Public evidence is permanent. Raw pub.dev bodies follow the existing 90-day internal retention policy; they are never committed. The D1 size measurement includes these tables. Admission and post-publication checks avoid repeated table scans during dispatch.
 
 Migration `0005_competitor_lookup_index.sql` indexes package/status lookups so shared evidence updates do not repeatedly scan the complete classification history.
 
@@ -464,8 +497,11 @@ dates. Missing fields remain null; valid partial score responses are not repeate
 fetched. Routine discovery registers only the current run, not all historical ranks.
 
 One sequential resource dispatcher owns each phase. Captured successful bodies survive
-crash/resume; durable D1 membership survives queue loss. Resource failures have three
-transient attempts, Retry-After cooldowns, and a global twelve-hour 403 probe interval.
+crash/resume and durable D1 membership survives queue loss. A real Worker Request
+is constructed for the pub.dev origin before counting an attempt. Redirects are
+rejected without following them. Requests time out after 25 seconds. Retryable
+failures have three attempts, sanitized reasons, Retry-After cooldowns and a
+global twelve-hour 403 probe interval.
 After seventy-two hours of persistent denial resources become explicitly unavailable.
 Human review operations stop on D1 quota by default and require an explicitly authorized
 `finalize` request with `{"resume":true}`; scheduled routine operations may defer until

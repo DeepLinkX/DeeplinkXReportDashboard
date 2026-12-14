@@ -1,0 +1,26 @@
+name: Verify dashboard
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: cp .dev.vars.example .dev.vars
+      - run: npm run types
+      - run: git diff --exit-code -- src/worker/env.d.ts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:python
+      - run: npm run build
+      - run: git diff --check && git show --check --oneline HEAD

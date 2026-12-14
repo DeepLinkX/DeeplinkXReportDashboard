@@ -6,6 +6,7 @@ import type { ProductCapability } from "../src/shared/intelligence.js";
 // fails generation, making capability/query coverage a release check.
 export const ACTION_PHRASES: Record<string, string[]> = {
   open: ["open", "launch"], view: ["map", "view map"],
+  chatByUsername: ["chat username", "chat by username"],
   chat: ["chat", "open chat", "chat phone number"], shareText: ["share", "share text"],
   directions: ["directions", "directions by text"], directionsWithCoords: ["directions coordinates", "directions with coordinates"],
   search: ["search"], nearbySearch: ["nearby search"], busSearch: ["bus search"],

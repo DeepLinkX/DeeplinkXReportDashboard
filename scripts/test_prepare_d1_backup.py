@@ -15,7 +15,7 @@ SPEC.loader.exec_module(prepare)
 
 class BackupPreparationTests(unittest.TestCase):
     def test_curl_fallback_reuses_chunk_body_and_parses_response(self):
-        with tempfile.TemporaryDirectory(prefix='deeplinkx-curl-test-', dir='/private/tmp') as root:
+        with tempfile.TemporaryDirectory(prefix='deeplinkx-curl-test-') as root:
             def fake_run(args, input, stdout, stderr, check):
                 config = input.decode('utf-8')
                 headers_path = Path(next(line.split(' = ', 1)[1].strip('"') for line in config.splitlines()
@@ -48,7 +48,7 @@ class BackupPreparationTests(unittest.TestCase):
             prepare.outside_repo(SCRIPT.parent / 'should-not-be-created.json')
 
     def test_chunk_export_orders_foreign_keys_and_stable_rows(self):
-        with tempfile.TemporaryDirectory(prefix='deeplinkx-import-test-', dir='/private/tmp') as root:
+        with tempfile.TemporaryDirectory(prefix='deeplinkx-import-test-') as root:
             root = Path(root)
             database = root / 'snapshot.sqlite'
             output = root / 'chunks'
@@ -71,8 +71,39 @@ class BackupPreparationTests(unittest.TestCase):
                 self.assertEqual(prepare.sha_bytes(prepare.stable(payload).encode()), entry['sha256'])
             connection.close()
 
+    def test_shared_inventory_and_review_chunks_survive_verification(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript('''
+            CREATE TABLE review_operations(id TEXT, product_commit TEXT, inventory_json TEXT);
+            CREATE TABLE system_state(key TEXT PRIMARY KEY, value_json TEXT);
+            CREATE TABLE review_operation_artifacts(operation_id TEXT, format TEXT, chunk_index INTEGER,
+                                                    content TEXT, content_hash TEXT);
+            INSERT INTO review_operations VALUES ('legacy', 'previous', '{}');
+        ''')
+        content = prepare.stable({'id': 'v3', 'product_commit': 'source', 'capabilities': [{'api': '東京'}]})
+        digest = prepare.sha_bytes(content.encode())
+        ref = json.dumps({'id': 'v3', 'inventory_ref': digest})
+        db.execute('INSERT INTO review_operations VALUES (?,?,?)', ('repair', 'source', ref))
+        self.assertEqual(prepare.review_integrity_errors(db), ['inventory:repair'])
+        db.execute('INSERT INTO system_state VALUES (?,?)', ('review-inventory:' + digest, content))
+        db.execute('INSERT INTO review_operation_artifacts VALUES (?,?,?,?,?)',
+                   ('repair', 'json', 0, content, digest))
+        self.assertEqual(prepare.review_integrity_errors(db), [])
+        db.execute("UPDATE review_operations SET product_commit='different' WHERE id='repair'")
+        self.assertEqual(prepare.review_integrity_errors(db), ['inventory:repair'])
+        db.execute("UPDATE review_operations SET product_commit='source' WHERE id='repair'")
+        db.execute("UPDATE system_state SET value_json='{}'")
+        db.execute('UPDATE review_operation_artifacts SET chunk_index=1')
+        self.assertEqual(prepare.review_integrity_errors(db), ['inventory:repair', 'artifact:repair:json:1'])
+        db.execute("UPDATE review_operation_artifacts SET chunk_index=0,content='changed'")
+        self.assertIn('artifact:repair:json:0', prepare.review_integrity_errors(db))
+        with tempfile.TemporaryDirectory(prefix='review-test-') as root:
+            with self.assertRaisesRegex(ValueError, 'Review integrity'):
+                prepare.export_chunks(db, Path(root) / 'chunks', 10, 1024)
+
     def test_verifier_flags_artifact_hash_corruption(self):
-        with tempfile.TemporaryDirectory(prefix='deeplinkx-verify-test-', dir='/private/tmp') as root:
+        with tempfile.TemporaryDirectory(prefix='deeplinkx-verify-test-') as root:
             database = Path(root) / 'snapshot.sqlite'
             connection = sqlite3.connect(database)
             connection.executescript('''
